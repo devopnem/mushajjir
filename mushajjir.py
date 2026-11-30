@@ -34,6 +34,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -52,7 +53,7 @@ from gi.repository import Pango, PangoCairo  # noqa: E402
 
 APP_NAME = "مُشَجِّر"
 APP_ID = "org.mushajjir.App"
-APP_VERSION = "1.5.0"
+APP_VERSION = "1.6.0"
 
 # Preferred Arabic fonts in priority order
 PREFERRED_ARABIC_FONTS = [
@@ -75,7 +76,29 @@ COLOR_SWATCHES = [
     ("عنبر فاتح", "#FEF3C7", "#332917"),
     ("وردي ناعم", "#FCE7F3", "#331D29"),
     ("بنفسجي خفيف", "#F3E8FF", "#281F36"),
+    ("رمادي فاتح (طباعة)", "#F3F4F6", "#23262B"),
+    ("رمادي متوسط (طباعة)", "#E5E7EB", "#30353D"),
+    ("رمادي داكن (طباعة)", "#D1D5DB", "#3D444E"),
 ]
+
+# Auto-color themes by tree depth: key -> (label_ar, [fill_idx_per_depth...])
+DEPTH_THEMES = {
+    "academic": ("أكاديمي ملون", [2, 1, 3, 4, 5, 6]),
+    "paper": ("ورقي دافئ", [1, 4, 3, 2, 0]),
+    "print_bw": ("طباعة أبيض وأسود", [9, 8, 7, 0]),
+    "clear": ("شفاف للجميع", [0]),
+}
+
+# Book / print page frame presets: key -> (label_ar, usable_width_mm, usable_height_mm)
+# Uses ~14mm margins on each side for typical book typesetting (converted to px at 96 DPI: 3.7795 px/mm)
+PAGE_FRAMES_MM = {
+    "none": ("بدون إطار صفحة", 0.0, 0.0),
+    "A5": ("A5 كتاب صغير (عرض 120 مم)", 120.0, 182.0),
+    "B5": ("B5 كتاب قياسي (عرض 144 مم)", 144.0, 218.0),
+    "A4": ("A4 عمودي (عرض 174 مم)", 174.0, 261.0),
+    "A4-landscape": ("A4 أفقي (عرض 261 مم)", 261.0, 174.0),
+}
+MM_TO_PX = 96.0 / 25.4
 
 
 def hex_to_rgb(hex_color: str) -> Tuple[float, float, float]:
@@ -150,6 +173,8 @@ class Node:
     free_pos: Optional[List[float]] = None  # [x, y] center if manually placed/dragged
     show_brace: bool = True  # Draw curly brace when note is non-empty
     branch_side: str = "down"  # "down" (تحت/يسار) or "up" (فوق/يمين)
+    collapsed: bool = False  # True to fold/hide descendants temporarily
+    leaf_cols: int = 0  # 0 = standard row; >=2 arranges leaf children in a neat grid
     seed: int = 0  # Deterministic seed for hand-drawn sketchy rendering
 
     # Transient computed layout fields (not serialized)
@@ -175,6 +200,8 @@ class Node:
             "free_pos": list(self.free_pos) if self.free_pos is not None else None,
             "show_brace": self.show_brace,
             "branch_side": self.branch_side,
+            "collapsed": self.collapsed,
+            "leaf_cols": self.leaf_cols,
             "seed": self.seed,
         }
 
@@ -192,6 +219,8 @@ class Node:
             free_pos=list(d["free_pos"]) if d.get("free_pos") is not None else None,
             show_brace=bool(d.get("show_brace", True)),
             branch_side=d.get("branch_side", "down"),
+            collapsed=bool(d.get("collapsed", False)),
+            leaf_cols=int(d.get("leaf_cols", 0)),
             seed=int(d.get("seed", abs(hash(d["id"])) % 100000)),
         )
 
@@ -237,6 +266,9 @@ class DiagramSettings:
     brace_height: float = 14.0
     line_spacing: float = 4.0
     line_width: float = 2.0
+    max_box_w: float = 0.0  # 0 = no auto-wrap; >0 wraps box & note text automatically (px)
+    page_frame: str = "none"  # "none", "A5", "B5", "A4", "A4-landscape"
+
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -259,6 +291,8 @@ class DiagramSettings:
             brace_height=float(d.get("brace_height", 14.0)),
             line_spacing=float(d.get("line_spacing", 4.0)),
             line_width=float(d.get("line_width", 2.0)),
+            max_box_w=float(d.get("max_box_w", 0.0)),
+            page_frame=str(d.get("page_frame", "none")),
         )
 
 
@@ -267,6 +301,20 @@ def get_config_path() -> Path:
     base = Path(xdg) if xdg else (Path.home() / ".config")
     return base / "mushajjir" / "config.json"
 
+
+def get_autosave_path() -> Path:
+    return get_config_path().parent / "autosave.json"
+
+
+_AR_DIACRITICS_RE = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
+
+
+def normalize_arabic_search(text: str) -> str:
+    """Normalize Arabic text for diacritic-insensitive and hamza-tolerant search."""
+    s = _AR_DIACRITICS_RE.sub("", text or "")
+    s = s.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ٱ", "ا")
+    s = s.replace("ى", "ي").replace("ة", "ه")
+    return " ".join(s.lower().split())
 
 def load_user_config() -> dict:
     path = get_config_path()
@@ -571,6 +619,75 @@ class Diagram:
             if not node.is_free:
                 node.free_pos = None
 
+    def is_node_visible(self, nid: str) -> bool:
+        curr = self.nodes.get(nid)
+        if curr is None:
+            return False
+        seen = set()
+        pid = curr.parent_id
+        while pid and pid not in seen and pid in self.nodes:
+            seen.add(pid)
+            parent = self.nodes[pid]
+            if parent.collapsed:
+                return False
+            pid = parent.parent_id
+        return True
+
+    def count_hidden_descendants(self, nid: str) -> int:
+        if nid not in self.nodes:
+            return 0
+        return max(0, len(self.collect_subtree_ids(nid)) - 1)
+
+    def expand_ancestors(self, nid: str) -> bool:
+        changed = False
+        curr = self.nodes.get(nid)
+        seen = set()
+        while curr and curr.parent_id and curr.parent_id not in seen and curr.parent_id in self.nodes:
+            seen.add(curr.parent_id)
+            parent = self.nodes[curr.parent_id]
+            if parent.collapsed:
+                parent.collapsed = False
+                changed = True
+            curr = parent
+        return changed
+
+    def get_node_depth(self, nid: str) -> int:
+        depth = 0
+        curr = self.nodes.get(nid)
+        seen = set()
+        while curr and curr.parent_id and curr.parent_id not in seen and curr.parent_id in self.nodes:
+            seen.add(curr.parent_id)
+            depth += 1
+            curr = self.nodes[curr.parent_id]
+        return depth
+
+    def apply_depth_theme(self, theme_key: str) -> None:
+        if theme_key not in DEPTH_THEMES:
+            return
+        _label, palette = DEPTH_THEMES[theme_key]
+        if not palette:
+            return
+        for nid, node in self.nodes.items():
+            depth = self.get_node_depth(nid)
+            node.fill_idx = palette[min(depth, len(palette) - 1)]
+
+    def get_siblings(self, nid: str) -> List[str]:
+        node = self.nodes.get(nid)
+        if not node:
+            return []
+        if node.parent_id and node.parent_id in self.nodes:
+            return [c for c in self.nodes[node.parent_id].children if c in self.nodes and self.is_node_visible(c)]
+        if node.id in self.root_ids:
+            return [r for r in self.root_ids if r in self.nodes and self.is_node_visible(r)]
+        return [nid]
+
+    def get_nodes_at_depth(self, depth: int) -> List[str]:
+        return [
+            nid
+            for nid in self.nodes
+            if self.is_node_visible(nid) and not self.nodes[nid].is_free and self.get_node_depth(nid) == depth
+        ]
+
     def to_dict(self) -> dict:
         return {
             "version": APP_VERSION,
@@ -659,11 +776,29 @@ def create_starter_diagram(settings: Optional[DiagramSettings] = None) -> Diagra
     return d
 
 
+_TAG_COLOR_RE = re.compile(r"\[c(\d+)\]")
+_TAG_SHAPE_RE = re.compile(r"\{(rect|rounded|dashed|none)\}")
+_TAG_GRID_RE = re.compile(r"\[grid=(\d+)\]")
+_LINK_LINE_RE = re.compile(r"^(.+?)\s*(--?>)\s*(.+?)(?:\s*:\s*(.*))?$")
+
+
 def parse_outline_text(text: str, settings: Optional[DiagramSettings] = None) -> Diagram:
-    """Parse an indented Arabic/Unicode outline (e.g. 'العنوان | الأمثلة') into a Diagram."""
+    """
+    Parse an indented Arabic/Unicode outline into a Diagram.
+    Supports:
+      - Indentation (2 spaces or Tab=4 spaces) & optional bullets (- * • – — +)
+      - 'Title | Note' with \n for multi-line and \n---\n for note dividers
+      - Optional extended tags:
+          * '^ ' prefix for upward/rightward bidirectional branch
+          * '[c0]'..'[c9]' for background color swatch
+          * '{rect}', '{rounded}', '{dashed}', '{none}' for box shape
+          * '[grid=2]' or '[grid=3]' to arrange leaf children in a neat grid
+          * 'Source -> Target : Label' (or '-->' for dashed) for custom cross-links
+    """
     diag = Diagram(settings=settings)
     stack: List[Tuple[int, str]] = []
     bullet_prefixes = ("- ", "* ", "• ", "– ", "— ", "+ ")
+    pending_links: List[Tuple[str, str, str, bool]] = []
 
     for raw_line in text.splitlines():
         if not raw_line.strip():
@@ -679,6 +814,25 @@ def parse_outline_text(text: str, settings: Optional[DiagramSettings] = None) ->
         if not stripped:
             continue
 
+        # Cross-link syntax: Source -> Target [: Label] or Source --> Target [: Label]
+        if "|" not in stripped and ("->" in stripped):
+            m_lk = _LINK_LINE_RE.match(stripped)
+            if m_lk:
+                src_t = m_lk.group(1).strip()
+                arrow_op = m_lk.group(2)
+                dst_t = m_lk.group(3).strip()
+                lbl = (m_lk.group(4) or "").strip()
+                if src_t and dst_t:
+                    pending_links.append((src_t, dst_t, lbl, arrow_op == "-->"))
+                    continue
+
+        branch_side = "down"
+        if stripped.startswith("^"):
+            rest = stripped[1:].lstrip(" ")
+            if rest:
+                branch_side = "up"
+                stripped = rest
+
         if "|" in stripped:
             left, right = stripped.split("|", 1)
             title = left.strip()
@@ -687,16 +841,115 @@ def parse_outline_text(text: str, settings: Optional[DiagramSettings] = None) ->
             title = stripped.strip()
             note = ""
 
+        fill_idx = 0
+        m_col = _TAG_COLOR_RE.search(title)
+        if m_col:
+            idx = int(m_col.group(1))
+            if 0 <= idx < len(COLOR_SWATCHES):
+                fill_idx = idx
+            title = _TAG_COLOR_RE.sub("", title)
+
+        shape = "rect"
+        m_sh = _TAG_SHAPE_RE.search(title)
+        if m_sh:
+            shape = m_sh.group(1)
+            title = _TAG_SHAPE_RE.sub("", title)
+
+        leaf_cols = 0
+        m_gr = _TAG_GRID_RE.search(title)
+        if m_gr:
+            gc = int(m_gr.group(1))
+            if 2 <= gc <= 6:
+                leaf_cols = gc
+            title = _TAG_GRID_RE.sub("", title)
+
+        title = " ".join(title.split()).replace("\\n", "\n").strip()
         if not title:
             continue
 
         while stack and stack[-1][0] >= indent:
             stack.pop()
         parent_id = stack[-1][1] if stack else None
-        node = diag.add_node(title, parent_id=parent_id, note=note)
+        node = diag.add_node(
+            title,
+            parent_id=parent_id,
+            note=note,
+            shape=shape,
+            fill_idx=fill_idx,
+            branch_side=branch_side if parent_id is not None else "down",
+        )
+        node.leaf_cols = leaf_cols
         stack.append((indent, node.id))
 
+    # Resolve cross-links by exact or normalized title
+    if pending_links and diag.nodes:
+        exact_map: Dict[str, str] = {}
+        norm_map: Dict[str, str] = {}
+        for nid, n in diag.nodes.items():
+            clean_t = n.title.replace("\n", " ").strip()
+            exact_map.setdefault(clean_t, nid)
+            norm_map.setdefault(normalize_arabic_search(clean_t), nid)
+
+        for src_t, dst_t, lbl, is_dashed in pending_links:
+            sid = exact_map.get(src_t) or norm_map.get(normalize_arabic_search(src_t))
+            did = exact_map.get(dst_t) or norm_map.get(normalize_arabic_search(dst_t))
+            if sid and did and sid != did:
+                lk = diag.add_link(sid, did, label=lbl)
+                if lk is not None:
+                    lk.dashed = is_dashed
+
     return diag
+
+
+def diagram_to_outline_text(diagram: Diagram) -> str:
+    """Serialize a Diagram back to indented Mushajjir outline text (round-trip)."""
+    lines: List[str] = []
+    visited = set()
+
+    def fmt_node(nid: str, depth: int) -> None:
+        if nid in visited or nid not in diagram.nodes:
+            return
+        visited.add(nid)
+        node = diagram.nodes[nid]
+        indent = "  " * depth
+        prefix = "^ " if (node.parent_id is not None and node.branch_side == "up") else ""
+        title_esc = node.title.replace("\n", "\\n").strip()
+        tags: List[str] = []
+        if 0 < node.fill_idx < len(COLOR_SWATCHES):
+            tags.append(f"[c{node.fill_idx}]")
+        if node.shape and node.shape != "rect":
+            tags.append(f"{{{node.shape}}}")
+        if node.leaf_cols >= 2:
+            tags.append(f"[grid={node.leaf_cols}]")
+        tag_str = (" " + " ".join(tags)) if tags else ""
+        if node.note.strip():
+            note_esc = node.note.strip().replace("\n", "\\n")
+            lines.append(f"{indent}{prefix}{title_esc}{tag_str} | {note_esc}")
+        else:
+            lines.append(f"{indent}{prefix}{title_esc}{tag_str}")
+        for cid in node.children:
+            fmt_node(cid, depth + 1)
+
+    for rid in diagram.root_ids:
+        fmt_node(rid, 0)
+    # Include any free boxes as top-level roots at the end
+    for nid, node in diagram.nodes.items():
+        if nid not in visited:
+            fmt_node(nid, 0)
+
+    if diagram.links:
+        lines.append("")
+        for lk in diagram.links:
+            if lk.src_id in diagram.nodes and lk.dst_id in diagram.nodes:
+                st = diagram.nodes[lk.src_id].title.replace("\n", " ").strip()
+                dt = diagram.nodes[lk.dst_id].title.replace("\n", " ").strip()
+                op = "-->" if lk.dashed else "->"
+                if lk.label.strip():
+                    lines.append(f"{st} {op} {dt} : {lk.label.strip()}")
+                else:
+                    lines.append(f"{st} {op} {dt}")
+
+    return "\n".join(lines)
 
 
 # =============================================================================
@@ -745,6 +998,7 @@ def make_pango_layout(
     font_size: int,
     bold: bool = False,
     line_spacing: float = 4.0,
+    max_width: float = 0.0,
 ) -> Pango.Layout:
     layout = PangoCairo.create_layout(cr)
     desc = Pango.FontDescription()
@@ -756,6 +1010,9 @@ def make_pango_layout(
     layout.set_alignment(Pango.Alignment.CENTER)
     layout.set_auto_dir(True)
     layout.set_spacing(int(max(0.0, line_spacing) * Pango.SCALE))
+    if max_width and max_width > 20.0:
+        layout.set_width(int(max_width * Pango.SCALE))
+        layout.set_wrap(Pango.WrapMode.WORD_CHAR)
     layout.set_text(format_multiline(text), -1)
     return layout
 
@@ -811,11 +1068,18 @@ class LayoutEngine:
         font_size: int,
         bold: bool = False,
         line_spacing: float = 4.0,
+        max_width: float = 0.0,
     ) -> Tuple[float, float]:
         if not text:
             return (0.0, 0.0)
         layout = make_pango_layout(
-            self._measure_cr, text, font_family, font_size, bold=bold, line_spacing=line_spacing
+            self._measure_cr,
+            text,
+            font_family,
+            font_size,
+            bold=bold,
+            line_spacing=line_spacing,
+            max_width=max_width,
         )
         _ox, _oy, w, h = get_tight_extents(layout)
         return (w, h)
@@ -826,6 +1090,7 @@ class LayoutEngine:
         font_family: str,
         font_size: int,
         line_spacing: float = 4.0,
+        max_width: float = 0.0,
     ) -> Tuple[float, float]:
         segments = parse_note_segments(note_text)
         if not segments:
@@ -838,7 +1103,12 @@ class LayoutEngine:
                 total_h += NOTE_DIVIDER_HEIGHT
             else:
                 w, h = self.measure_text(
-                    content, font_family, font_size, bold=False, line_spacing=line_spacing
+                    content,
+                    font_family,
+                    font_size,
+                    bold=False,
+                    line_spacing=line_spacing,
+                    max_width=max_width,
                 )
                 max_w = max(max_w, w)
                 total_h += h
@@ -846,15 +1116,26 @@ class LayoutEngine:
 
     def layout(self, diagram: Diagram) -> None:
         s = diagram.settings
+        wrap_w = max(0.0, s.max_box_w - s.box_pad_x * 2.0) if s.max_box_w > 40.0 else 0.0
+        note_wrap_w = max(0.0, s.max_box_w * 1.15) if s.max_box_w > 40.0 else 0.0
         for node in diagram.nodes.values():
             tw, th = self.measure_text(
-                node.title or " ", s.font_family, s.font_size, bold=False, line_spacing=s.line_spacing
+                node.title or " ",
+                s.font_family,
+                s.font_size,
+                bold=False,
+                line_spacing=s.line_spacing,
+                max_width=wrap_w,
             )
             node.w = max(MIN_BOX_W, tw + s.box_pad_x * 2.0)
             node.h = max(s.min_box_h, th + s.box_pad_y * 2.0)
             if node.note.strip():
                 nw, nh = self.measure_note(
-                    node.note, s.font_family, s.note_font_size, line_spacing=s.line_spacing
+                    node.note,
+                    s.font_family,
+                    s.note_font_size,
+                    line_spacing=s.line_spacing,
+                    max_width=note_wrap_w,
                 )
                 node.note_w = nw
                 node.note_h = nh
@@ -896,17 +1177,36 @@ class LayoutEngine:
 
         def split_children(nid: str) -> Tuple[List[str], List[str]]:
             node = diagram.nodes[nid]
+            if node.collapsed:
+                return ([], [])
             valid = [c for c in node.children if c in diagram.nodes]
             down = [c for c in valid if diagram.nodes[c].branch_side != "up"]
             up = [c for c in valid if diagram.nodes[c].branch_side == "up"]
             return (down, up)
+
+        def is_leaf_grid(node: Node, children_ids: List[str]) -> bool:
+            if node.leaf_cols < 2 or len(children_ids) <= node.leaf_cols:
+                return False
+            for cid in children_ids:
+                cn = diagram.nodes[cid]
+                if not cn.collapsed and any(gc in diagram.nodes for gc in cn.children):
+                    return False
+            return True
 
         def calc_width(nid: str) -> float:
             node = diagram.nodes[nid]
             down, up = split_children(nid)
             w = node.total_w
             if down:
-                dw = sum(calc_width(c) for c in down) + s.h_gap * (len(down) - 1)
+                if is_leaf_grid(node, down):
+                    cols = node.leaf_cols
+                    col_widths = [0.0] * cols
+                    for idx, cid in enumerate(down):
+                        cw = calc_width(cid)
+                        col_widths[idx % cols] = max(col_widths[idx % cols], cw)
+                    dw = sum(col_widths) + s.h_gap * (cols - 1)
+                else:
+                    dw = sum(calc_width(c) for c in down) + s.h_gap * (len(down) - 1)
                 w = max(w, dw)
             if up:
                 uw = sum(calc_width(c) for c in up) + s.h_gap * (len(up) - 1)
@@ -928,19 +1228,39 @@ class LayoutEngine:
             down, up = split_children(nid)
 
             if down:
-                down_total = sum(subtree_w[c] for c in down) + s.h_gap * (len(down) - 1)
-                cur_right = node.x + down_total / 2.0
                 _, _, _, ny1 = node_visual_extents(node, "vertical")
                 child_top = ny1 + s.v_gap
-                for cid in down:
-                    cw = subtree_w[cid]
-                    assign_node(cid, cur_right - cw, child_top, growing_up=False)
-                    cur_right -= cw + s.h_gap
-                # If only downward children exist, center parent over them cleanly
-                if not up:
-                    first_c = diagram.nodes[down[0]]
-                    last_c = diagram.nodes[down[-1]]
-                    node.x = (first_c.x + last_c.x) / 2.0
+                if is_leaf_grid(node, down):
+                    cols = node.leaf_cols
+                    col_widths = [0.0] * cols
+                    for idx, cid in enumerate(down):
+                        col_widths[idx % cols] = max(col_widths[idx % cols], subtree_w[cid])
+                    grid_total = sum(col_widths) + s.h_gap * (cols - 1)
+                    row_gap = max(14.0, s.v_gap * 0.45)
+                    cur_y = child_top
+                    for r_start in range(0, len(down), cols):
+                        row_ids = down[r_start : r_start + cols]
+                        row_h = max(diagram.nodes[c].total_h for c in row_ids)
+                        cur_right = node.x + grid_total / 2.0
+                        for col_i, cid in enumerate(row_ids):
+                            col_w = col_widths[col_i]
+                            cn = diagram.nodes[cid]
+                            cn.x = cur_right - col_w / 2.0
+                            cn.y = cur_y + cn.h / 2.0
+                            cur_right -= col_w + s.h_gap
+                        cur_y += row_h + row_gap
+                else:
+                    down_total = sum(subtree_w[c] for c in down) + s.h_gap * (len(down) - 1)
+                    cur_right = node.x + down_total / 2.0
+                    for cid in down:
+                        cw = subtree_w[cid]
+                        assign_node(cid, cur_right - cw, child_top, growing_up=False)
+                        cur_right -= cw + s.h_gap
+                    # If only downward children exist, center parent over them cleanly
+                    if not up:
+                        first_c = diagram.nodes[down[0]]
+                        last_c = diagram.nodes[down[-1]]
+                        node.x = (first_c.x + last_c.x) / 2.0
 
             if up:
                 up_total = sum(subtree_w[c] for c in up) + s.h_gap * (len(up) - 1)
@@ -975,6 +1295,8 @@ class LayoutEngine:
 
         def split_children(nid: str) -> Tuple[List[str], List[str]]:
             node = diagram.nodes[nid]
+            if node.collapsed:
+                return ([], [])
             valid = [c for c in node.children if c in diagram.nodes]
             left = [c for c in valid if diagram.nodes[c].branch_side != "up"]
             right = [c for c in valid if diagram.nodes[c].branch_side == "up"]
@@ -1050,6 +1372,8 @@ class LayoutEngine:
         max_x = float("-inf")
         max_y = float("-inf")
         for n in diagram.nodes.values():
+            if not diagram.is_node_visible(n.id):
+                continue
             nx0, ny0, nx1, ny1 = node_visual_extents(n, s.direction)
             min_x = min(min_x, nx0)
             min_y = min(min_y, ny0)
@@ -1132,6 +1456,7 @@ class DiagramRenderer:
         diagram: Diagram,
         dark_canvas: bool = False,
         selected_id: Optional[str] = None,
+        selected_ids: Optional[set] = None,
         hover_id: Optional[str] = None,
         selected_link_id: Optional[str] = None,
         hover_link_id: Optional[str] = None,
@@ -1139,6 +1464,8 @@ class DiagramRenderer:
         guides: Optional[List[Tuple[str, float, float, float]]] = None,
         bg_mode: str = "theme",
         bounds: Optional[Tuple[float, float, float, float]] = None,
+        show_page_frame: bool = False,
+        marquee_rect: Optional[Tuple[float, float, float, float]] = None,
     ) -> None:
         if bg_mode == "white":
             is_dark = False
@@ -1167,9 +1494,14 @@ class DiagramRenderer:
         cr.set_line_cap(cairo.LINE_CAP_ROUND)
         cr.set_line_join(cairo.LINE_JOIN_ROUND)
 
+        if show_page_frame and diagram.settings.page_frame in PAGE_FRAMES_MM and diagram.settings.page_frame != "none":
+            self._draw_page_frame_guide(cr, diagram, is_dark)
+
         self._draw_all_tree_branches(cr, diagram, fg)
 
         for lk in diagram.links:
+            if not (diagram.is_node_visible(lk.src_id) and diagram.is_node_visible(lk.dst_id)):
+                continue
             self._draw_custom_link(
                 cr,
                 diagram,
@@ -1181,7 +1513,13 @@ class DiagramRenderer:
                 is_hover=(lk.id == hover_link_id),
             )
 
+        sel_set = set(selected_ids) if selected_ids else set()
+        if selected_id:
+            sel_set.add(selected_id)
+
         for node in diagram.nodes.values():
+            if not diagram.is_node_visible(node.id):
+                continue
             self._draw_node(
                 cr,
                 diagram,
@@ -1192,10 +1530,24 @@ class DiagramRenderer:
                 accent=accent,
                 free_badge=free_badge,
                 is_dark=is_dark,
-                is_selected=(node.id == selected_id),
+                is_selected=(node.id in sel_set),
                 is_hover=(node.id == hover_id),
                 is_connect_src=(node.id == connect_src_id),
             )
+
+        if marquee_rect is not None:
+            mx0, my0, mx1, my1 = marquee_rect
+            rx, ry = min(mx0, mx1), min(my0, my1)
+            rw, rh = abs(mx1 - mx0), abs(my1 - my0)
+            cr.save()
+            cr.set_source_rgba(accent[0], accent[1], accent[2], 0.14)
+            cr.rectangle(rx, ry, rw, rh)
+            cr.fill_preserve()
+            cr.set_source_rgba(accent[0], accent[1], accent[2], 0.85)
+            cr.set_line_width(1.3)
+            cr.set_dash([5.0, 3.0])
+            cr.stroke()
+            cr.restore()
 
         if guides:
             cr.save()
@@ -1212,11 +1564,65 @@ class DiagramRenderer:
                 cr.stroke()
             cr.restore()
 
+    def _draw_page_frame_guide(self, cr: cairo.Context, diagram: Diagram, is_dark: bool) -> None:
+        key = diagram.settings.page_frame
+        if key not in PAGE_FRAMES_MM or key == "none":
+            return
+        label_ar, w_mm, h_mm = PAGE_FRAMES_MM[key]
+        pw = w_mm * MM_TO_PX
+        ph = h_mm * MM_TO_PX
+        # Center frame horizontally around visible diagram bounds
+        vis = [n for n in diagram.nodes.values() if diagram.is_node_visible(n.id)]
+        if not vis:
+            cx, top_y = 0.0, -40.0
+            diag_w = 0.0
+        else:
+            s = diagram.settings
+            min_x = min(node_visual_extents(n, s.direction)[0] for n in vis)
+            max_x = max(node_visual_extents(n, s.direction)[2] for n in vis)
+            min_y = min(node_visual_extents(n, s.direction)[1] for n in vis)
+            cx = (min_x + max_x) / 2.0
+            top_y = min_y - 24.0
+            diag_w = max_x - min_x
+
+        fx0 = cx - pw / 2.0
+        fy0 = top_y
+        cr.save()
+        if is_dark:
+            cr.set_source_rgba(0.96, 0.72, 0.25, 0.45)
+        else:
+            cr.set_source_rgba(0.82, 0.42, 0.08, 0.55)
+        cr.set_line_width(1.4)
+        cr.set_dash([8.0, 5.0])
+        cr.rectangle(fx0, fy0, pw, ph)
+        cr.stroke()
+        cr.set_dash([])
+        scale_ratio = min(1.0, pw / diag_w) if diag_w > 1.0 else 1.0
+        eff_pt = diagram.settings.font_size * scale_ratio
+        warn = " ⚠ الخط سيصغر عند الطباعة" if eff_pt < 9.5 else " ✓ مناسب للطباعة"
+        caption = f"إطار {label_ar} | حجم الخط الفعلي ≈ {eff_pt:.1f}pt{warn}"
+        layout = make_pango_layout(cr, caption, diagram.settings.font_family, 11)
+        ox, oy, tw, th = get_tight_extents(layout)
+        cr.move_to(fx0 + pw - tw - ox - 4.0, fy0 - th - oy - 6.0)
+        PangoCairo.show_layout(cr, layout)
+        cr.restore()
+
     def _draw_all_tree_branches(self, cr: cairo.Context, diagram: Diagram, fg: Tuple[float, float, float]) -> None:
         s = diagram.settings
         for parent in diagram.nodes.values():
+            if parent.collapsed or not diagram.is_node_visible(parent.id):
+                continue
             valid_children = [diagram.nodes[c] for c in parent.children if c in diagram.nodes]
             if not valid_children:
+                continue
+            # If leaf_cols grid is active on vertical layout, draw clean direct orthogonal/curved connectors
+            if s.direction == "vertical" and parent.leaf_cols >= 2 and len(valid_children) > parent.leaf_cols:
+                down_c = [c for c in valid_children if c.y >= parent.y]
+                up_c = [c for c in valid_children if c.y < parent.y]
+                if down_c:
+                    self._draw_grid_branches_vertical(cr, diagram, parent, down_c, fg)
+                if up_c:
+                    self._draw_orthogonal_vertical(cr, diagram, parent, up_c, fg, upward=True)
                 continue
             if s.connector == "orthogonal":
                 if s.direction == "vertical":
@@ -1238,6 +1644,44 @@ class DiagramRenderer:
             else:
                 for child in valid_children:
                     self._draw_single_branch(cr, diagram, parent, child, fg)
+
+    def _draw_grid_branches_vertical(
+        self,
+        cr: cairo.Context,
+        diagram: Diagram,
+        parent: Node,
+        children: List[Node],
+        fg: Tuple[float, float, float],
+    ) -> None:
+        s = diagram.settings
+        _, _, _, p_bottom = node_visual_extents(parent, "vertical")
+        start_y = p_bottom + 2.0
+        first_row_y = min(c.y - c.h / 2.0 for c in children)
+        bus_y = start_y + (first_row_y - start_y) * 0.5
+        cols = parent.leaf_cols
+        # Group children by column index
+        col_groups: Dict[int, List[Node]] = {}
+        for idx, c in enumerate(children):
+            col_groups.setdefault(idx % cols, []).append(c)
+        col_xs = [grp[0].x for grp in col_groups.values()]
+        cr.save()
+        cr.set_source_rgb(*fg)
+        cr.set_line_width(s.line_width)
+        rng = random.Random(parent.seed + 71)
+        self._stroke_segment(cr, parent.x, start_y, parent.x, bus_y, s.style, rng)
+        min_cx, max_cx = min(min(col_xs), parent.x), max(max(col_xs), parent.x)
+        if abs(max_cx - min_cx) > 1.0:
+            self._stroke_segment(cr, min_cx, bus_y, max_cx, bus_y, s.style, rng)
+        for grp in col_groups.values():
+            cx = grp[0].x
+            top_c = grp[0]
+            self._stroke_segment(cr, cx, bus_y, cx, top_c.y - top_c.h / 2.0, s.style, rng)
+            for i in range(len(grp) - 1):
+                c_prev = grp[i]
+                c_next = grp[i + 1]
+                _, _, _, prev_bot = node_visual_extents(c_prev, "vertical")
+                self._stroke_segment(cr, cx, prev_bot + 1.0, cx, c_next.y - c_next.h / 2.0, s.style, rng)
+        cr.restore()
 
     def _draw_orthogonal_vertical(
         self,
@@ -1657,9 +2101,12 @@ class DiagramRenderer:
             cr.fill()
             cr.restore()
 
+        wrap_w = max(0.0, s.max_box_w - s.box_pad_x * 2.0) if s.max_box_w > 40.0 else 0.0
         cr.save()
         cr.set_source_rgb(*fg)
-        layout = make_pango_layout(cr, node.title or " ", s.font_family, s.font_size, line_spacing=s.line_spacing)
+        layout = make_pango_layout(
+            cr, node.title or " ", s.font_family, s.font_size, line_spacing=s.line_spacing, max_width=wrap_w
+        )
         ox, oy, tw, th = get_tight_extents(layout)
         cr.move_to(node.x - tw / 2.0 - ox, node.y - th / 2.0 - oy)
         PangoCairo.show_layout(cr, layout)
@@ -1667,6 +2114,31 @@ class DiagramRenderer:
 
         if node.note.strip():
             self._draw_node_note(cr, diagram, node, fg, note_fg)
+
+        if node.collapsed and node.children:
+            hidden_cnt = diagram.count_hidden_descendants(node.id)
+            if hidden_cnt > 0:
+                badge_txt = f"+{hidden_cnt}"
+                cr.save()
+                bl = make_pango_layout(cr, badge_txt, s.font_family, 10, bold=True)
+                box_ox, box_oy, bw, bh = get_tight_extents(bl)
+                pw_b = max(22.0, bw + 10.0)
+                ph_b = max(16.0, bh + 6.0)
+                if s.direction == "vertical":
+                    bx = node.x - pw_b / 2.0
+                    _, _, _, ny1 = node_visual_extents(node, "vertical")
+                    by = ny1 + 3.0
+                else:
+                    nx0, _, _, _ = node_visual_extents(node, "horizontal")
+                    bx = nx0 - pw_b - 4.0
+                    by = node.y - ph_b / 2.0
+                cr.set_source_rgb(*accent)
+                self._rounded_rect_path(cr, bx, by, pw_b, ph_b, ph_b / 2.0)
+                cr.fill()
+                cr.set_source_rgb(1.0, 1.0, 1.0)
+                cr.move_to(bx + pw_b / 2.0 - bw / 2.0 - box_ox, by + ph_b / 2.0 - bh / 2.0 - box_oy)
+                PangoCairo.show_layout(cr, bl)
+                cr.restore()
 
     def _draw_node_note(
         self,
@@ -1690,8 +2162,14 @@ class DiagramRenderer:
                 th += NOTE_DIVIDER_HEIGHT
                 rendered_parts.append(("divider", None, 0.0, 0.0, NOTE_DIVIDER_MIN_W, NOTE_DIVIDER_HEIGHT))
             else:
+                note_wrap_w = max(0.0, s.max_box_w * 1.15) if s.max_box_w > 40.0 else 0.0
                 layout = make_pango_layout(
-                    cr, content, s.font_family, s.note_font_size, line_spacing=s.line_spacing
+                    cr,
+                    content,
+                    s.font_family,
+                    s.note_font_size,
+                    line_spacing=s.line_spacing,
+                    max_width=note_wrap_w,
                 )
                 ox, oy, pw, ph = get_tight_extents(layout)
                 tw = max(tw, pw)
@@ -2400,7 +2878,15 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             self.undo_stack: List[dict] = self.tabs[0].undo_stack
             self.redo_stack: List[dict] = self.tabs[0].redo_stack
             self.selected_id: Optional[str] = self.tabs[0].selected_id
+            self.selected_ids: set = {self.selected_id} if self.selected_id else set()
             self.selected_link_id: Optional[str] = self.tabs[0].selected_link_id
+            self._marquee_start: Optional[Tuple[float, float]] = None
+            self._marquee_end: Optional[Tuple[float, float]] = None
+            self._drag_multi_starts: Dict[str, Tuple[float, float]] = {}
+            self._search_matches: List[str] = []
+            self._search_idx: int = -1
+            self._syncing_outline: bool = False
+            self._outline_debounce_id: int = 0
 
             self.hover_id: Optional[str] = None
             self.hover_link_id: Optional[str] = None
@@ -2428,7 +2914,12 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             self._refresh_tab_bar()
             self._update_window_title()
             self._sync_inspector()
+            self._sync_live_outline()
             GLib.idle_add(self._fit_initial_view)
+            GLib.timeout_add_seconds(30, self._autosave_tick)
+            self.connect("close-request", self._on_window_close_request)
+            if not loaded_any:
+                GLib.idle_add(self._check_autosave_recovery)
 
         def _build_ui(self, Gtk, Gdk, Gio, GLib) -> None:
             self._Gtk = Gtk
@@ -2467,6 +2958,18 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             btn_import = Gtk.Button(label="استيراد نص", tooltip_text="استيراد مخطط من نص بمسافات بادئة (Ctrl+I)")
             btn_import.connect("clicked", lambda *_: self._show_outline_import_dialog())
             header.pack_start(btn_import)
+
+            self.btn_live_outline = Gtk.ToggleButton(
+                label="محرر نصي حي",
+                tooltip_text="إظهار/إخفاء لوحة النص المتزامنة مع الرسم (F8)",
+            )
+            self.btn_live_outline.set_active(False)
+            self.btn_live_outline.connect("toggled", self._on_live_outline_toggled)
+            header.pack_start(self.btn_live_outline)
+
+            btn_search = Gtk.Button(icon_name="system-search-symbolic", tooltip_text="بحث سريع في المخطط (Ctrl+F)")
+            btn_search.connect("clicked", lambda *_: self._toggle_search_bar(show=True))
+            header.pack_start(btn_search)
 
             btn_save = Gtk.Button(icon_name="document-save-symbolic", tooltip_text="حفظ (Ctrl+S)")
             btn_save.connect("clicked", lambda *_: self._save_file(save_as=False))
@@ -2591,6 +3094,52 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             tab_bar_row.append(btn_new_tab)
             root_vbox.append(tab_bar_row)
 
+            # Auto-save recovery banner (hidden unless autosave.json exists on startup)
+            self.recovery_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            self.recovery_bar.add_css_class("tab-bar-strip")
+            self.recovery_lbl = Gtk.Label(
+                label="توجد جلسة غير محفوظة من تشغيل سابق — هل تريد استردادها؟",
+                xalign=0.0,
+                hexpand=True,
+            )
+            btn_rec_yes = Gtk.Button(label="استرداد الجلسة")
+            btn_rec_yes.add_css_class("suggested-action")
+            btn_rec_yes.connect("clicked", lambda *_: self._restore_autosave())
+            btn_rec_no = Gtk.Button(label="تجاهل")
+            btn_rec_no.connect("clicked", lambda *_: self._dismiss_autosave())
+            self.recovery_bar.append(self.recovery_lbl)
+            self.recovery_bar.append(btn_rec_yes)
+            self.recovery_bar.append(btn_rec_no)
+            self.recovery_bar.set_visible(False)
+            root_vbox.append(self.recovery_bar)
+
+            # Quick Search Bar (Ctrl+F, diacritic-insensitive Arabic search)
+            self.search_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.search_bar.add_css_class("tab-bar-strip")
+            self.search_entry = Gtk.Entry(placeholder_text="بحث في العناوين والأمثلة (يتجاهل التشكيل والهمزات)...")
+            self.search_entry.set_hexpand(True)
+            self.search_entry.connect("changed", self._on_search_changed)
+            self.search_entry.connect("activate", lambda *_: self._search_step(1))
+            s_key = Gtk.EventControllerKey()
+            s_key.connect("key-pressed", self._on_search_entry_key)
+            self.search_entry.add_controller(s_key)
+            self.search_count_lbl = Gtk.Label(label="0 / 0")
+            self.search_count_lbl.add_css_class("hint-label")
+            btn_sprev = Gtk.Button(label="السابق", tooltip_text="النتيجة السابقة (Shift+Enter)")
+            btn_sprev.connect("clicked", lambda *_: self._search_step(-1))
+            btn_snext = Gtk.Button(label="التالي", tooltip_text="النتيجة التالية (Enter)")
+            btn_snext.connect("clicked", lambda *_: self._search_step(1))
+            btn_sclose = Gtk.Button(label="×", tooltip_text="إغلاق البحث (Esc)")
+            btn_sclose.add_css_class("flat")
+            btn_sclose.connect("clicked", lambda *_: self._toggle_search_bar(show=False))
+            self.search_bar.append(self.search_entry)
+            self.search_bar.append(self.search_count_lbl)
+            self.search_bar.append(btn_sprev)
+            self.search_bar.append(btn_snext)
+            self.search_bar.append(btn_sclose)
+            self.search_bar.set_visible(False)
+            root_vbox.append(self.search_bar)
+
             self.paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
             self.paned.set_vexpand(True)
             self.paned.set_hexpand(True)
@@ -2612,12 +3161,50 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             self.sidebar_scroll.set_child(sidebar)
             self._build_inspector(sidebar)
 
+            self.canvas_paned = Gtk.Paned(orientation=Gtk.Orientation.HORIZONTAL)
+            self.canvas_paned.set_hexpand(True)
+            self.canvas_paned.set_vexpand(True)
+            self.canvas_paned.set_wide_handle(True)
+            self.canvas_paned.set_resize_start_child(True)
+            self.canvas_paned.set_shrink_start_child(False)
+            self.canvas_paned.set_resize_end_child(False)
+            self.canvas_paned.set_shrink_end_child(True)
+            self.paned.set_end_child(self.canvas_paned)
+
             self.canvas = Gtk.DrawingArea()
             self.canvas.set_hexpand(True)
             self.canvas.set_vexpand(True)
             self.canvas.set_focusable(True)
             self.canvas.set_draw_func(self._on_draw)
-            self.paned.set_end_child(self.canvas)
+            self.canvas_paned.set_start_child(self.canvas)
+
+            # Live Split-View Outline Editor panel (toggled via F8)
+            self.live_outline_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            self.live_outline_box.add_css_class("sidebar-panel")
+            self.live_outline_box.set_size_request(260, -1)
+            lo_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            lo_lbl = Gtk.Label(label="المحرر النصي المتزامن", xalign=0.0, hexpand=True)
+            lo_lbl.add_css_class("section-title")
+            btn_copy_txt = Gtk.Button(label="نسخ النص", tooltip_text="نسخ المخطط الحالي كنص للحافظة")
+            btn_copy_txt.connect("clicked", lambda *_: self.copy_outline_text_to_clipboard())
+            lo_hdr.append(lo_lbl)
+            lo_hdr.append(btn_copy_txt)
+            self.live_outline_box.append(lo_hdr)
+            lo_hint = Gtk.Label(
+                label="يدعم: ^ للعلوي، [c1..c9] للون، {rounded} للشكل، [grid=2] للشبكة، و A -> B : تسمية.",
+                xalign=0.0,
+            )
+            lo_hint.set_wrap(True)
+            lo_hint.add_css_class("hint-label")
+            self.live_outline_box.append(lo_hint)
+            lo_scroll, self.tv_live_outline = make_multiline_box(
+                Gtk, min_height=200, on_changed=self._on_live_outline_changed
+            )
+            lo_scroll.set_vexpand(True)
+            lo_scroll.set_max_content_height(1400)
+            self.live_outline_box.append(lo_scroll)
+            self.live_outline_box.set_visible(False)
+            self.canvas_paned.set_end_child(self.live_outline_box)
 
             click_ctrl = Gtk.GestureClick()
             click_ctrl.set_button(0)
@@ -2755,17 +3342,36 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             shape_row.append(self.dd_shape)
             box.append(shape_row)
 
-            box.append(Gtk.Label(label="لون الخلفية:", xalign=0.0))
-            swatch_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            box.append(Gtk.Label(label="لون الخلفية (ينطبق على كل المحدد):", xalign=0.0))
+            swatch_row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            swatch_row2 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
             self._swatch_buttons = []
             for idx, (cname, _h_light, _h_dark) in enumerate(COLOR_SWATCHES):
                 btn = Gtk.Button(tooltip_text=cname)
                 btn.add_css_class("swatch-btn")
                 btn.add_css_class(f"swatch-{idx}")
                 btn.connect("clicked", lambda _b, i=idx: self._on_swatch_clicked(i))
-                swatch_box.append(btn)
+                if idx < 5:
+                    swatch_row1.append(btn)
+                else:
+                    swatch_row2.append(btn)
                 self._swatch_buttons.append(btn)
-            box.append(swatch_box)
+            box.append(swatch_row1)
+            box.append(swatch_row2)
+
+            grid_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            grid_row.append(Gtk.Label(label="ترتيب الأبناء النهائيين:", xalign=0.0, hexpand=True))
+            self.dd_leaf_cols = Gtk.DropDown.new_from_strings(["صف عادي", "عمودان (شبكة)", "3 أعمدة (شبكة)"])
+            self.dd_leaf_cols.connect("notify::selected", self._on_leaf_cols_changed)
+            grid_row.append(self.dd_leaf_cols)
+            box.append(grid_row)
+
+            self.btn_toggle_collapse = Gtk.Button(
+                label="طيّ / فتح فروع هذا المربع (Space)",
+                tooltip_text="إخفاء أو إظهار الفروع التابعة لهذا المربع مؤقتاً لتسهيل التركيز",
+            )
+            self.btn_toggle_collapse.connect("clicked", lambda *_: self.toggle_collapse_selected())
+            box.append(self.btn_toggle_collapse)
 
             self.btn_release_free = Gtk.Button(
                 label="إعادة هذا المربع للمحاذاة التلقائية",
@@ -2876,6 +3482,38 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             vg_row.append(self.spin_vgap)
             box.append(vg_row)
 
+            mw_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            mw_row.append(
+                Gtk.Label(
+                    label="أقصى عرض للمربع (التفاف):",
+                    xalign=0.0,
+                    hexpand=True,
+                )
+            )
+            self.spin_max_w = Gtk.SpinButton.new_with_range(0, 480, 20)
+            self.spin_max_w.set_tooltip_text("0 = بدون التفاف تلقائي؛ مثلاً 180 أو 220 لالتفاف النص الطويل تلقائياً")
+            self.spin_max_w.connect("value-changed", self._on_max_box_w_changed)
+            mw_row.append(self.spin_max_w)
+            box.append(mw_row)
+
+            self._page_frame_keys = list(PAGE_FRAMES_MM.keys())
+            pf_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            pf_row.append(Gtk.Label(label="إطار مقاس الصفحة:", xalign=0.0, hexpand=True))
+            self.dd_page_frame = Gtk.DropDown.new_from_strings([PAGE_FRAMES_MM[k][0] for k in self._page_frame_keys])
+            self.dd_page_frame.connect("notify::selected", self._on_page_frame_changed)
+            pf_row.append(self.dd_page_frame)
+            box.append(pf_row)
+
+            self._depth_theme_keys = list(DEPTH_THEMES.keys())
+            dt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.dd_depth_theme = Gtk.DropDown.new_from_strings([DEPTH_THEMES[k][0] for k in self._depth_theme_keys])
+            self.dd_depth_theme.set_hexpand(True)
+            btn_apply_theme = Gtk.Button(label="تلوين حسب المستوى")
+            btn_apply_theme.connect("clicked", lambda *_: self._apply_selected_depth_theme())
+            dt_row.append(self.dd_depth_theme)
+            dt_row.append(btn_apply_theme)
+            box.append(dt_row)
+
             btn_save_defaults = Gtk.Button(
                 label="حفظ الخيارات الحالية كافتراضية",
                 tooltip_text="حفظ جميع الخيارات الحالية كخيارات تلقائية للمخططات الجديدة",
@@ -2900,7 +3538,9 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                 "• Enter داخل النص: سطر جديد (و --- لفاصل أفقي)\n"
                 "• Ctrl+C / Ctrl+V: نسخ ولصق الفرع كاملاً\n"
                 "• Ctrl+Shift+C: نسخ المخطط للحافظة (SVG / PNG)\n"
-                "• Ctrl+I: استيراد مخطط من نص بمسافات بادئة\n"
+                "• Ctrl+I: استيراد نص  |  F8: محرر نصي حي\n"
+                "• Ctrl+F: بحث (يتجاهل التشكيل)  |  Space: طيّ/فتح فرع\n"
+                "• Ctrl+نقرة أو Shift+سحب: تحديد متعدد\n"
                 "• النقر على سهم حر: تعديله أو حذفه بـ Delete\n"
                 "• Ctrl+Enter في النوافذ المنبثقة: حفظ\n"
                 "• Ctrl+E: فتح نافذة التصدير (Enter للحفظ)\n"
@@ -3029,6 +3669,11 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                     flip_lbl = "نقل الفرع للأسفل ↓" if node.branch_side == "up" else "نقل الفرع للأعلى ↑"
                     new_side = "down" if node.branch_side == "up" else "up"
                     add_item(flip_lbl, lambda s=new_side: self._flip_selected_side(s))
+                if node.children:
+                    col_lbl = "فتح الفروع المطوية (Space)" if node.collapsed else "طيّ فروع هذا المربع (Space)"
+                    add_item(col_lbl, self.toggle_collapse_selected)
+                add_item("تحديد كل النظراء", lambda nid=hit_id: self.select_siblings_of(nid))
+                add_item("تحديد كل عقد هذا المستوى", lambda nid=hit_id: self.select_same_depth_as(nid))
                 add_item("نسخ الفرع (Ctrl+C)", self.copy_selected_subtree)
                 if self._node_clipboard is not None:
                     add_item("لصق الفرع هنا (Ctrl+V)", self.paste_subtree_to_selected)
@@ -3064,6 +3709,7 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                 if self._node_clipboard is not None:
                     add_item("لصق الفرع المنسوخ (Ctrl+V)", self.paste_subtree_to_selected)
                 add_item("استيراد مخطط من نص (Ctrl+I)", self._show_outline_import_dialog)
+                add_item("نسخ المخطط كنص للحافظة", self.copy_outline_text_to_clipboard)
                 add_item("إعادة محاذاة الشجرة تلقائياً", self.auto_layout_all)
                 add_item("ملاءمة المخطط للشاشة", self.fit_to_view)
 
@@ -3083,6 +3729,8 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
 
         def hit_test(self, wx: float, wy: float) -> Optional[str]:
             for node in reversed(list(self.diagram.nodes.values())):
+                if not self.diagram.is_node_visible(node.id):
+                    continue
                 if (
                     node.x - node.w / 2.0 - 4 <= wx <= node.x + node.w / 2.0 + 4
                     and node.y - node.h / 2.0 - 4 <= wy <= node.y + node.h / 2.0 + 4
@@ -3142,6 +3790,7 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
         def _relayout_and_redraw(self) -> None:
             self.layout_engine.layout(self.diagram)
             self.canvas.queue_draw()
+            self._sync_live_outline()
 
         def _update_status(self, msg: str) -> None:
             self.status_label.set_text(f"{msg}   |   العناصر: {len(self.diagram.nodes)}")
@@ -3159,16 +3808,24 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             cr.save()
             cr.translate(self.pan_x, self.pan_y)
             cr.scale(self.zoom, self.zoom)
+            m_rect = (
+                (self._marquee_start[0], self._marquee_start[1], self._marquee_end[0], self._marquee_end[1])
+                if (self._marquee_start is not None and self._marquee_end is not None)
+                else None
+            )
             self.renderer.render(
                 cr,
                 self.diagram,
                 dark_canvas=self.dark_canvas,
                 selected_id=self.selected_id,
+                selected_ids=self.selected_ids,
                 hover_id=self.hover_id,
                 selected_link_id=self.selected_link_id,
                 hover_link_id=self.hover_link_id,
                 connect_src_id=self.connect_src_id or self.reparent_src_id,
                 guides=self._active_guides,
+                show_page_frame=True,
+                marquee_rect=m_rect,
             )
             cr.restore()
 
@@ -3256,14 +3913,28 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                     self.canvas.queue_draw()
                 return
 
+            state = gesture.get_current_event_state()
+            ctrl_down = bool(state & self._Gdk.ModifierType.CONTROL_MASK)
             if hit:
-                self.selected_id = hit
+                if ctrl_down:
+                    if hit in self.selected_ids:
+                        self.selected_ids.discard(hit)
+                        self.selected_id = next(iter(self.selected_ids), None)
+                    else:
+                        self.selected_ids.add(hit)
+                        self.selected_id = hit
+                else:
+                    self.selected_id = hit
+                    self.selected_ids = {hit}
                 self.selected_link_id = None
             elif hit_link:
                 self.selected_id = None
+                self.selected_ids = set()
                 self.selected_link_id = hit_link
             else:
-                self.selected_id = None
+                if not ctrl_down:
+                    self.selected_id = None
+                    self.selected_ids = set()
                 self.selected_link_id = None
             self._sync_inspector()
             self.canvas.queue_draw()
@@ -3283,7 +3954,13 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             self._drag_moved = False
             self._active_guides = []
 
-            if btn == 2 or (btn == 1 and hit is None):
+            state = gesture.get_current_event_state()
+            shift_down = bool(state & self._Gdk.ModifierType.SHIFT_MASK)
+            if btn == 1 and hit is None and shift_down:
+                self._drag_mode = "marquee"
+                self._marquee_start = (wx, wy)
+                self._marquee_end = (wx, wy)
+            elif btn == 2 or (btn == 1 and hit is None):
                 self._drag_mode = "pan"
                 self._drag_pan_start = (self.pan_x, self.pan_y)
             elif btn == 1 and hit is not None and not self.connect_mode:
@@ -3291,11 +3968,24 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                 self._drag_node_id = hit
                 node = self.diagram.nodes[hit]
                 self._drag_node_start = (node.x, node.y)
+                if hit not in self.selected_ids:
+                    self.selected_ids = {hit}
                 self.selected_id = hit
+                self._drag_multi_starts = {
+                    nid: (self.diagram.nodes[nid].x, self.diagram.nodes[nid].y)
+                    for nid in self.selected_ids
+                    if nid in self.diagram.nodes
+                }
                 self._sync_inspector()
 
         def _on_drag_update(self, _gesture, offset_x: float, offset_y: float) -> None:
-            if self._drag_mode == "pan":
+            if self._drag_mode == "marquee" and self._marquee_start is not None:
+                self._marquee_end = (
+                    self._marquee_start[0] + offset_x / self.zoom,
+                    self._marquee_start[1] + offset_y / self.zoom,
+                )
+                self.canvas.queue_draw()
+            elif self._drag_mode == "pan":
                 self.pan_x = self._drag_pan_start[0] + offset_x
                 self.pan_y = self._drag_pan_start[1] + offset_y
                 self.canvas.queue_draw()
@@ -3308,19 +3998,42 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                 raw_x = self._drag_node_start[0] + offset_x / self.zoom
                 raw_y = self._drag_node_start[1] + offset_y / self.zoom
                 sx, sy, guides = self.layout_engine.compute_snap(self.diagram, self._drag_node_id, raw_x, raw_y)
-                node = self.diagram.nodes[self._drag_node_id]
-                node.free_pos = [sx, sy]
-                node.x = sx
-                node.y = sy
+                dx = sx - self._drag_node_start[0]
+                dy = sy - self._drag_node_start[1]
+                for nid, (orig_x, orig_y) in self._drag_multi_starts.items():
+                    if nid in self.diagram.nodes:
+                        n = self.diagram.nodes[nid]
+                        n.free_pos = [orig_x + dx, orig_y + dy]
+                        n.x = orig_x + dx
+                        n.y = orig_y + dy
                 self._active_guides = guides
                 self.canvas.queue_draw()
 
         def _on_drag_end(self, _gesture, _ox: float, _oy: float) -> None:
-            if self._drag_mode == "node" and self._drag_moved:
+            if self._drag_mode == "marquee" and self._marquee_start and self._marquee_end:
+                x0 = min(self._marquee_start[0], self._marquee_end[0])
+                x1 = max(self._marquee_start[0], self._marquee_end[0])
+                y0 = min(self._marquee_start[1], self._marquee_end[1])
+                y1 = max(self._marquee_start[1], self._marquee_end[1])
+                picked = {
+                    nid
+                    for nid, n in self.diagram.nodes.items()
+                    if self.diagram.is_node_visible(nid) and (x0 <= n.x <= x1 and y0 <= n.y <= y1)
+                }
+                self.selected_ids = picked
+                self.selected_id = next(iter(picked), None)
+                self.selected_link_id = None
+                self._marquee_start = None
+                self._marquee_end = None
                 self._sync_inspector()
-                self._update_status("تم نقل المربع بحرية مع توجيه الفروع تلقائياً")
+                if picked:
+                    self._update_status(f"تم تحديد {len(picked)} مربع")
+            elif self._drag_mode == "node" and self._drag_moved:
+                self._sync_inspector()
+                self._update_status("تم نقل المربعات بحرية مع توجيه الفروع تلقائياً")
             self._drag_mode = None
             self._drag_node_id = None
+            self._drag_multi_starts = {}
             self._active_guides = []
             self.canvas.queue_draw()
 
@@ -3362,6 +4075,12 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             # Global shortcuts that work regardless of Arabic/English layout OR text focus
             if name == "F9":
                 self.btn_sidebar.set_active(not self.btn_sidebar.get_active())
+                return True
+            if name == "F8":
+                self.btn_live_outline.set_active(not self.btn_live_outline.get_active())
+                return True
+            if ctrl_down and letter == "f":
+                self._toggle_search_bar(show=True)
                 return True
             if ctrl_down and letter == "s":
                 self._save_file(save_as=shift_down)
@@ -3450,6 +4169,9 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                 if self.selected_id:
                     self.delete_selected()
                     return True
+            if name == "space" and not ctrl_down and self.selected_id:
+                self.toggle_collapse_selected()
+                return True
             if letter == "c" and not ctrl_down:
                 self.btn_connect.set_active(not self.btn_connect.get_active())
                 return True
@@ -3742,20 +4464,24 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             self._update_status("تمت إضافة مربع حر — اسحبه لأي موضع")
 
         def delete_selected(self) -> None:
-            if not self.selected_id or self.selected_id not in self.diagram.nodes:
+            targets = [nid for nid in (self.selected_ids or ({self.selected_id} if self.selected_id else set())) if nid in self.diagram.nodes]
+            if not targets:
                 return
-            node = self.diagram.nodes[self.selected_id]
-            next_sel = node.parent_id
             self._push_undo()
-            self.diagram.delete_node(self.selected_id)
-            self.selected_id = (
-                next_sel
-                if next_sel in self.diagram.nodes
-                else (self.diagram.root_ids[0] if self.diagram.root_ids else None)
-            )
+            fallback_parent = self.diagram.nodes[targets[0]].parent_id
+            for nid in targets:
+                if nid in self.diagram.nodes:
+                    self.diagram.delete_node(nid)
+            if fallback_parent and fallback_parent in self.diagram.nodes:
+                self.selected_id = fallback_parent
+            elif self.diagram.root_ids:
+                self.selected_id = self.diagram.root_ids[0]
+            else:
+                self.selected_id = next(iter(self.diagram.nodes), None)
+            self.selected_ids = {self.selected_id} if self.selected_id else set()
             self._relayout_and_redraw()
             self._sync_inspector()
-            self._update_status("تم الحذف")
+            self._update_status(f"تم حذف {len(targets)} مربع")
 
         def auto_layout_all(self) -> None:
             self._push_undo()
@@ -3820,6 +4546,13 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                 self.dd_side.set_selected(1 if node.branch_side == "up" else 0)
                 shapes = ["rect", "rounded", "dashed", "none"]
                 self.dd_shape.set_selected(shapes.index(node.shape) if node.shape in shapes else 0)
+                lc_idx = 1 if node.leaf_cols == 2 else (2 if node.leaf_cols >= 3 else 0)
+                self.dd_leaf_cols.set_selected(lc_idx)
+                self.dd_leaf_cols.set_sensitive(True)
+                self.btn_toggle_collapse.set_sensitive(bool(node.children))
+                self.btn_toggle_collapse.set_label(
+                    "فتح الفروع المطوية (Space)" if node.collapsed else "طيّ فروع هذا المربع (Space)"
+                )
                 self.btn_release_free.set_sensitive((not node.is_free) and (node.free_pos is not None))
                 self.btn_clear_links.set_sensitive(self.diagram.has_links_for_node(node.id))
                 for idx, btn in enumerate(self._swatch_buttons):
@@ -3830,6 +4563,8 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             else:
                 set_textview_text(self.tv_title, "")
                 set_textview_text(self.tv_note, "")
+                self.dd_leaf_cols.set_sensitive(False)
+                self.btn_toggle_collapse.set_sensitive(False)
                 self.btn_release_free.set_sensitive(False)
                 self.btn_clear_links.set_sensitive(False)
 
@@ -3848,6 +4583,9 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             self.spin_brace_h.set_value(s.brace_height)
             self.spin_hgap.set_value(s.h_gap)
             self.spin_vgap.set_value(s.v_gap)
+            self.spin_max_w.set_value(s.max_box_w)
+            pf_idx = self._page_frame_keys.index(s.page_frame) if s.page_frame in self._page_frame_keys else 0
+            self.dd_page_frame.set_selected(pf_idx)
 
             self._updating_ui = False
 
@@ -3868,11 +4606,20 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             self._mark_dirty()
             self._relayout_and_redraw()
 
+        def _active_target_ids(self) -> List[str]:
+            ids = [nid for nid in self.selected_ids if nid in self.diagram.nodes]
+            if not ids and self.selected_id and self.selected_id in self.diagram.nodes:
+                ids = [self.selected_id]
+            return ids
+
         def _on_brace_toggled(self, sw, _pspec) -> None:
-            if self._updating_ui or not self.selected_id or self.selected_id not in self.diagram.nodes:
+            targets = self._active_target_ids()
+            if self._updating_ui or not targets:
                 return
             self._push_undo()
-            self.diagram.nodes[self.selected_id].show_brace = sw.get_active()
+            val = sw.get_active()
+            for nid in targets:
+                self.diagram.nodes[nid].show_brace = val
             self._relayout_and_redraw()
 
         def _on_branch_side_changed(self, dd, _pspec) -> None:
@@ -3882,20 +4629,309 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             self._flip_selected_side(side)
 
         def _on_shape_changed(self, dd, _pspec) -> None:
-            if self._updating_ui or not self.selected_id or self.selected_id not in self.diagram.nodes:
+            targets = self._active_target_ids()
+            if self._updating_ui or not targets:
                 return
             shapes = ["rect", "rounded", "dashed", "none"]
+            sh = shapes[dd.get_selected()]
             self._push_undo()
-            self.diagram.nodes[self.selected_id].shape = shapes[dd.get_selected()]
+            for nid in targets:
+                self.diagram.nodes[nid].shape = sh
             self._relayout_and_redraw()
 
         def _on_swatch_clicked(self, idx: int) -> None:
-            if not self.selected_id or self.selected_id not in self.diagram.nodes:
+            targets = self._active_target_ids()
+            if not targets:
                 return
             self._push_undo()
-            self.diagram.nodes[self.selected_id].fill_idx = idx
+            for nid in targets:
+                self.diagram.nodes[nid].fill_idx = idx
             self._sync_inspector()
             self.canvas.queue_draw()
+            self._sync_live_outline()
+
+        def _on_leaf_cols_changed(self, dd, _pspec) -> None:
+            targets = self._active_target_ids()
+            if self._updating_ui or not targets:
+                return
+            cols_map = [0, 2, 3]
+            val = cols_map[dd.get_selected()]
+            self._push_undo()
+            for nid in targets:
+                self.diagram.nodes[nid].leaf_cols = val
+            self._relayout_and_redraw()
+
+        def toggle_collapse_selected(self) -> None:
+            targets = [nid for nid in self._active_target_ids() if self.diagram.nodes[nid].children]
+            if not targets:
+                return
+            self._push_undo()
+            new_state = not self.diagram.nodes[targets[0]].collapsed
+            for nid in targets:
+                self.diagram.nodes[nid].collapsed = new_state
+            self._relayout_and_redraw()
+            self._sync_inspector()
+            self._update_status("تم طيّ الفروع" if new_state else "تم فتح الفروع")
+
+        def select_siblings_of(self, nid: str) -> None:
+            sibs = self.diagram.get_siblings(nid)
+            if not sibs:
+                return
+            self.selected_ids = set(sibs)
+            self.selected_id = nid
+            self.selected_link_id = None
+            self._sync_inspector()
+            self.canvas.queue_draw()
+            self._update_status(f"تم تحديد {len(sibs)} من النظراء")
+
+        def select_same_depth_as(self, nid: str) -> None:
+            depth = self.diagram.get_node_depth(nid)
+            same = self.diagram.get_nodes_at_depth(depth)
+            if not same:
+                return
+            self.selected_ids = set(same)
+            self.selected_id = nid
+            self.selected_link_id = None
+            self._sync_inspector()
+            self.canvas.queue_draw()
+            self._update_status(f"تم تحديد {len(same)} مربع في المستوى {depth + 1}")
+
+        def _on_max_box_w_changed(self, spin) -> None:
+            if self._updating_ui:
+                return
+            self.diagram.settings.max_box_w = float(spin.get_value())
+            self._mark_dirty()
+            self._relayout_and_redraw()
+
+        def _on_page_frame_changed(self, dd, _pspec) -> None:
+            if self._updating_ui:
+                return
+            self.diagram.settings.page_frame = self._page_frame_keys[dd.get_selected()]
+            self._mark_dirty()
+            self.canvas.queue_draw()
+
+        def _apply_selected_depth_theme(self) -> None:
+            key = self._depth_theme_keys[self.dd_depth_theme.get_selected()]
+            self._push_undo()
+            self.diagram.apply_depth_theme(key)
+            self._sync_inspector()
+            self.canvas.queue_draw()
+            self._sync_live_outline()
+            self._update_status(f"تم تطبيق التلوين التلقائي: {DEPTH_THEMES[key][0]}")
+
+        # --- Live Split-View Outline & Copy Outline Text ---
+        def _on_live_outline_toggled(self, btn) -> None:
+            visible = btn.get_active()
+            self.live_outline_box.set_visible(visible)
+            if visible:
+                self._sync_live_outline(force=True)
+                w = max(600, self.canvas_paned.get_allocated_width() or 900)
+                self.canvas_paned.set_position(int(w * 0.66))
+
+        def _sync_live_outline(self, force: bool = False) -> None:
+            if not hasattr(self, "live_outline_box"):
+                return
+            if not force and not self.live_outline_box.get_visible():
+                return
+            if self._syncing_outline:
+                return
+            self._syncing_outline = True
+            try:
+                txt = diagram_to_outline_text(self.diagram)
+                if get_textview_text(self.tv_live_outline) != txt:
+                    set_textview_text(self.tv_live_outline, txt)
+            finally:
+                self._syncing_outline = False
+
+        def _on_live_outline_changed(self, _buf) -> None:
+            if self._syncing_outline:
+                return
+            if self._outline_debounce_id:
+                self._GLib.source_remove(self._outline_debounce_id)
+                self._outline_debounce_id = 0
+            self._outline_debounce_id = self._GLib.timeout_add(350, self._apply_live_outline_text)
+
+        def _apply_live_outline_text(self) -> bool:
+            self._outline_debounce_id = 0
+            if self._syncing_outline:
+                return False
+            raw = get_textview_text(self.tv_live_outline)
+            new_diag = parse_outline_text(raw, settings=DiagramSettings.from_dict(self.diagram.settings.to_dict()))
+            if not new_diag.nodes:
+                return False
+            self._syncing_outline = True
+            try:
+                self._push_undo()
+                self.diagram = new_diag
+                self._current_tab().diagram = new_diag
+                self.selected_id = new_diag.root_ids[0] if new_diag.root_ids else None
+                self.selected_ids = {self.selected_id} if self.selected_id else set()
+                self.selected_link_id = None
+                self.layout_engine.layout(self.diagram)
+                self.canvas.queue_draw()
+                self._sync_inspector()
+                self._update_status(f"تم تحديث المخطط حياً ({len(new_diag.nodes)} عنصر)")
+            finally:
+                self._syncing_outline = False
+            return False
+
+        def copy_outline_text_to_clipboard(self) -> None:
+            txt = diagram_to_outline_text(self.diagram)
+            display = self._Gdk.Display.get_default()
+            if display is not None:
+                display.get_clipboard().set(txt)
+                self._update_status("تم نسخ نص المخطط إلى الحافظة (جاهز للذكاء الاصطناعي أو التحرير)")
+
+        # --- Diacritic-Insensitive Quick Search (Ctrl+F) ---
+        def _toggle_search_bar(self, show: Optional[bool] = None) -> None:
+            target = (not self.search_bar.get_visible()) if show is None else show
+            self.search_bar.set_visible(target)
+            if target:
+                self.search_entry.grab_focus()
+                self.search_entry.select_region(0, -1)
+                self._on_search_changed(self.search_entry)
+            else:
+                self.canvas.grab_focus()
+
+        def _on_search_entry_key(self, _ctrl, keyval, _code, state) -> bool:
+            name = self._Gdk.keyval_name(keyval) or ""
+            if name == "Escape":
+                self._toggle_search_bar(show=False)
+                return True
+            if name in ("Return", "KP_Enter") and (state & self._Gdk.ModifierType.SHIFT_MASK):
+                self._search_step(-1)
+                return True
+            return False
+
+        def _on_search_changed(self, entry) -> None:
+            q = normalize_arabic_search(entry.get_text())
+            self._search_matches = []
+            self._search_idx = -1
+            if q:
+                for nid, node in self.diagram.nodes.items():
+                    hay = normalize_arabic_search(f"{node.title} {node.note}")
+                    if q in hay:
+                        self._search_matches.append(nid)
+            if self._search_matches:
+                self._search_idx = 0
+                self._focus_search_match()
+            else:
+                self.search_count_lbl.set_text("0 / 0")
+
+        def _search_step(self, delta: int) -> None:
+            if not self._search_matches:
+                return
+            self._search_idx = (self._search_idx + delta) % len(self._search_matches)
+            self._focus_search_match()
+
+        def _focus_search_match(self) -> None:
+            if not (0 <= self._search_idx < len(self._search_matches)):
+                return
+            nid = self._search_matches[self._search_idx]
+            if nid not in self.diagram.nodes:
+                return
+            if self.diagram.expand_ancestors(nid):
+                self.layout_engine.layout(self.diagram)
+            self.selected_id = nid
+            self.selected_ids = {nid}
+            self.selected_link_id = None
+            node = self.diagram.nodes[nid]
+            cw = self.canvas.get_width() or 800
+            ch = self.canvas.get_height() or 600
+            self.pan_x = cw / 2.0 - node.x * self.zoom
+            self.pan_y = ch / 2.0 - node.y * self.zoom
+            self.search_count_lbl.set_text(f"{self._search_idx + 1} / {len(self._search_matches)}")
+            self._sync_inspector()
+            self.canvas.queue_draw()
+
+        # --- Auto-Save & Crash Recovery ---
+        def _autosave_tick(self) -> bool:
+            try:
+                self._save_active_tab_state()
+                dirty_tabs = [t for t in self.tabs if t.dirty]
+                ap = get_autosave_path()
+                if not dirty_tabs:
+                    if ap.is_file():
+                        ap.unlink()
+                    return True
+                ap.parent.mkdir(parents=True, exist_ok=True)
+                payload = {
+                    "version": APP_VERSION,
+                    "tabs": [
+                        {
+                            "title": t.display_name(),
+                            "current_file": t.current_file,
+                            "diagram": t.diagram.to_dict(),
+                        }
+                        for t in dirty_tabs
+                    ],
+                }
+                ap.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
+            return True
+
+        def _check_autosave_recovery(self) -> bool:
+            ap = get_autosave_path()
+            if ap.is_file():
+                try:
+                    data = json.loads(ap.read_text(encoding="utf-8"))
+                    tabs_data = data.get("tabs", [])
+                    if tabs_data:
+                        self.recovery_lbl.set_text(
+                            f"توجد جلسة غير محفوظة ({len(tabs_data)} مخطط) من تشغيل سابق — هل تريد استردادها؟"
+                        )
+                        self.recovery_bar.set_visible(True)
+                except Exception:
+                    pass
+            return False
+
+        def _restore_autosave(self) -> None:
+            ap = get_autosave_path()
+            self.recovery_bar.set_visible(False)
+            if not ap.is_file():
+                return
+            try:
+                data = json.loads(ap.read_text(encoding="utf-8"))
+                tabs_data = data.get("tabs", [])
+                restored = 0
+                for item in tabs_data:
+                    diag = Diagram.from_dict(item["diagram"])
+                    self._tab_counter += 1
+                    new_tab = DiagramTab(
+                        id=uuid.uuid4().hex[:8],
+                        diagram=diag,
+                        current_file=item.get("current_file"),
+                        selected_id=diag.root_ids[0] if diag.root_ids else None,
+                        dirty=True,
+                        is_starter=False,
+                        view_initialized=False,
+                        title_fallback=item.get("title") or f"مسترد {self._tab_counter}",
+                    )
+                    self.tabs.append(new_tab)
+                    restored += 1
+                if restored:
+                    self._switch_to_tab(len(self.tabs) - 1)
+                    self._update_status(f"تم استرداد {restored} مخطط من الحفظ التلقائي")
+                ap.unlink(missing_ok=True)
+            except Exception as exc:
+                self._update_status(f"تعذّر استرداد الحفظ التلقائي: {exc}")
+
+        def _dismiss_autosave(self) -> None:
+            self.recovery_bar.set_visible(False)
+            try:
+                get_autosave_path().unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        def _on_window_close_request(self, _win) -> bool:
+            # Cleanly clear autosave if no dirty tabs remain
+            if not any(t.dirty for t in self.tabs):
+                try:
+                    get_autosave_path().unlink(missing_ok=True)
+                except Exception:
+                    pass
+            return False
 
         def _on_dir_changed(self, dd, _pspec) -> None:
             if self._updating_ui:
@@ -4076,6 +5112,7 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             self.undo_stack = tab.undo_stack
             self.redo_stack = tab.redo_stack
             self.selected_id = tab.selected_id
+            self.selected_ids = {self.selected_id} if self.selected_id else set()
             self.selected_link_id = tab.selected_link_id
             self.zoom = tab.zoom
             self.pan_x = tab.pan_x
@@ -4518,13 +5555,26 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             Gdk = self._Gdk
             GLib = self._GLib
             win = Gtk.Window(transient_for=self, modal=True, title="تصدير المخطط")
-            win.set_default_size(360, 210)
+            win.set_default_size(420, 260)
             vbox = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
             vbox.set_margin_top(14)
             vbox.set_margin_bottom(14)
             vbox.set_margin_start(16)
             vbox.set_margin_end(16)
             win.set_child(vbox)
+
+            preset_lbl = Gtk.Label(label="قوالب تصدير سريعة:", xalign=0.0)
+            preset_lbl.add_css_class("hint-label")
+            vbox.append(preset_lbl)
+
+            preset_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            btn_p_book = Gtk.Button(label="للكتاب (SVG أبيض)", hexpand=True)
+            btn_p_print = Gtk.Button(label="للطباعة (PDF أبيض)", hexpand=True)
+            btn_p_slide = Gtk.Button(label="للشرح (PNG شفاف)", hexpand=True)
+            preset_row.append(btn_p_book)
+            preset_row.append(btn_p_print)
+            preset_row.append(btn_p_slide)
+            vbox.append(preset_row)
 
             fmt_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             fmt_row.append(Gtk.Label(label="الصيغة:", xalign=0.0, hexpand=True))
@@ -4577,6 +5627,15 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                 if win.get_visible():
                     btn_go.grab_focus()
                 return False
+
+            def apply_preset(fmt_i: int, bg_i: int) -> None:
+                dd_fmt.set_selected(fmt_i)
+                dd_bg.set_selected(bg_i)
+                GLib.idle_add(focus_save_btn)
+
+            btn_p_book.connect("clicked", lambda *_: apply_preset(0, 0))
+            btn_p_print.connect("clicked", lambda *_: apply_preset(1, 0))
+            btn_p_slide.connect("clicked", lambda *_: apply_preset(2, 1))
 
             dd_fmt.connect("notify::selected", lambda *_: GLib.idle_add(focus_save_btn))
             dd_bg.connect("notify::selected", lambda *_: GLib.idle_add(focus_save_btn))
@@ -4659,8 +5718,12 @@ def main() -> int:
         prog="mushajjir",
         description="مُشَجِّر — برنامج خفيف لصناعة المخططات التعليمية والتشجير العربي (GTK4 + Cairo + Pango)",
     )
-    parser.add_argument("files", nargs="*", help="ملف أو ملفات مخطط .msh لفتحها أو تصديرها")
+    parser.add_argument("files", nargs="*", help="ملف أو ملفات مخطط .msh (أو .txt/.md مع --export)")
+    parser.add_argument("--import", dest="import_text", metavar="TXT", help="استيراد مخطط من ملف نصي (أو '-' لقراءة stdin)")
     parser.add_argument("--export", metavar="OUT", help="تصدير مباشر بدون واجهة إلى .svg أو .pdf أو .png")
+    parser.add_argument("--export-text", metavar="OUT_TXT", help="تصدير مخطط .msh إلى صيغة نصية متدرجة (أو '-' للطرفية)")
+    parser.add_argument("--max-width", type=float, default=0.0, help="أقصى عرض للمربع بالبكسل للالتفاف التلقائي (0 = بدون)")
+    parser.add_argument("--theme", choices=list(DEPTH_THEMES.keys()), help="تطبيق تلوين تلقائي حسب المستوى عند التصدير")
     parser.add_argument("--bg", choices=["white", "transparent", "dark"], default="white", help="خلفية التصدير")
     parser.add_argument("--style", choices=["sketchy", "clean"], help="تجاوز نمط الرسم عند التصدير")
     parser.add_argument("--dir", choices=["vertical", "horizontal"], help="تجاوز اتجاه المخطط عند التصدير")
@@ -4672,13 +5735,38 @@ def main() -> int:
         install_desktop_entry()
         return 0
 
-    if args.export:
+    def _load_cli_diagram() -> Diagram:
+        if args.import_text:
+            raw = sys.stdin.read() if args.import_text == "-" else Path(args.import_text).read_text(encoding="utf-8")
+            return parse_outline_text(raw, settings=get_default_diagram_settings())
         first_file = args.files[0] if args.files else None
-        diag = Diagram.load_json(first_file) if first_file else create_starter_diagram()
+        if first_file:
+            if first_file.lower().endswith((".txt", ".md", ".outline")):
+                raw = Path(first_file).read_text(encoding="utf-8")
+                return parse_outline_text(raw, settings=get_default_diagram_settings())
+            return Diagram.load_json(first_file)
+        return create_starter_diagram()
+
+    if args.export_text:
+        diag = _load_cli_diagram()
+        out_txt = diagram_to_outline_text(diag)
+        if args.export_text == "-":
+            print(out_txt)
+        else:
+            Path(args.export_text).write_text(out_txt + "\n", encoding="utf-8")
+            print(f"Exported text: {args.export_text}")
+        return 0
+
+    if args.export:
+        diag = _load_cli_diagram()
         if args.style:
             diag.settings.style = args.style
         if args.dir:
             diag.settings.direction = args.dir
+        if args.max_width and args.max_width > 0:
+            diag.settings.max_box_w = args.max_width
+        if args.theme:
+            diag.apply_depth_theme(args.theme)
         export_diagram(diag, args.export, bg_mode=args.bg, scale=args.scale)
         print(f"Exported: {args.export}")
         return 0
