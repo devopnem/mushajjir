@@ -53,7 +53,7 @@ from gi.repository import Pango, PangoCairo  # noqa: E402
 
 APP_NAME = "مُشَجِّر"
 APP_ID = "org.mushajjir.App"
-APP_VERSION = "1.6.0"
+APP_VERSION = "1.7.0"
 
 # Preferred Arabic fonts in priority order
 PREFERRED_ARABIC_FONTS = [
@@ -166,6 +166,7 @@ class Node:
     title: str
     note: str = ""  # Multi-line text under/above/beside curly brace
     parent_id: Optional[str] = None
+    co_parent_id: Optional[str] = None  # Optional second parent ID (الأصل الثاني)
     children: List[str] = field(default_factory=list)
     shape: str = "rect"  # "rect", "rounded", "dashed", "none"
     fill_idx: int = 0  # Index into COLOR_SWATCHES
@@ -193,6 +194,7 @@ class Node:
             "title": self.title,
             "note": self.note,
             "parent_id": self.parent_id,
+            "co_parent_id": self.co_parent_id,
             "children": list(self.children),
             "shape": self.shape,
             "fill_idx": self.fill_idx,
@@ -212,6 +214,7 @@ class Node:
             title=d.get("title", ""),
             note=d.get("note", ""),
             parent_id=d.get("parent_id"),
+            co_parent_id=d.get("co_parent_id"),
             children=list(d.get("children", [])),
             shape=d.get("shape", "rect"),
             fill_idx=int(d.get("fill_idx", 0)),
@@ -368,6 +371,7 @@ class Diagram:
         shape: str = "rect",
         fill_idx: int = 0,
         branch_side: Optional[str] = None,
+        co_parent_id: Optional[str] = None,
     ) -> Node:
         nid = self.new_id()
         # Inherit parent's branch_side if not explicitly provided
@@ -379,11 +383,23 @@ class Diagram:
         else:
             resolved_side = branch_side
 
+        resolved_co_parent: Optional[str] = None
+        if (
+            not is_free
+            and parent_id
+            and parent_id in self.nodes
+            and co_parent_id
+            and co_parent_id in self.nodes
+            and co_parent_id != parent_id
+        ):
+            resolved_co_parent = co_parent_id
+
         node = Node(
             id=nid,
             title=title,
             note=note,
             parent_id=None if is_free else parent_id,
+            co_parent_id=resolved_co_parent,
             is_free=is_free,
             free_pos=free_pos,
             shape=shape,
@@ -400,6 +416,56 @@ class Diagram:
             self.root_ids.append(nid)
         return node
 
+    def set_co_parent(self, nid: str, co_parent_id: Optional[str]) -> bool:
+        """Attach or clear a second parent (الأصل الثاني) for an existing tree node."""
+        if nid not in self.nodes:
+            return False
+        node = self.nodes[nid]
+        if node.is_free:
+            return False
+        if co_parent_id is None:
+            node.co_parent_id = None
+            node.free_pos = None
+            return True
+        if node.parent_id is None or node.parent_id not in self.nodes:
+            return False
+        if co_parent_id not in self.nodes or co_parent_id == nid or co_parent_id == node.parent_id:
+            return False
+        if co_parent_id in self.collect_subtree_ids(nid):
+            return False
+        node.co_parent_id = co_parent_id
+        node.free_pos = None
+        return True
+
+    def add_shared_child(
+        self,
+        parent1_id: str,
+        parent2_id: str,
+        title: str = "فرع مشترك",
+        note: str = "",
+        branch_side: Optional[str] = None,
+    ) -> Optional[Node]:
+        """Add a child node belonging to two parents simultaneously."""
+        if (
+            parent1_id == parent2_id
+            or parent1_id not in self.nodes
+            or parent2_id not in self.nodes
+        ):
+            return None
+        p1, p2 = self.nodes[parent1_id], self.nodes[parent2_id]
+        # Preserve RTL sibling/root order so primary parent is the earlier one in the list
+        if p1.parent_id == p2.parent_id:
+            seq = self.nodes[p1.parent_id].children if (p1.parent_id and p1.parent_id in self.nodes) else self.root_ids
+            if parent1_id in seq and parent2_id in seq and seq.index(parent2_id) < seq.index(parent1_id):
+                parent1_id, parent2_id = parent2_id, parent1_id
+        return self.add_node(
+            title,
+            parent_id=parent1_id,
+            co_parent_id=parent2_id,
+            note=note,
+            branch_side=branch_side,
+        )
+
     def set_subtree_side(self, nid: str, side: str) -> None:
         """Flip a node and its entire subtree to 'up' or 'down', clearing stale free_pos."""
         if nid not in self.nodes:
@@ -414,8 +480,25 @@ class Diagram:
         if nid not in self.nodes:
             return
         node = self.nodes[nid]
+        subtree_ids = set(self.collect_subtree_ids(nid))
         for cid in list(node.children):
-            self.delete_node(cid)
+            cnode = self.nodes.get(cid)
+            if (
+                cnode is not None
+                and cnode.co_parent_id
+                and cnode.co_parent_id in self.nodes
+                and cnode.co_parent_id not in subtree_ids
+            ):
+                # Promote shared child to its surviving co-parent instead of deleting it
+                surviving = self.nodes[cnode.co_parent_id]
+                if cid in node.children:
+                    node.children.remove(cid)
+                cnode.parent_id = surviving.id
+                cnode.co_parent_id = None
+                if cid not in surviving.children:
+                    surviving.children.append(cid)
+            else:
+                self.delete_node(cid)
         if node.parent_id and node.parent_id in self.nodes:
             parent = self.nodes[node.parent_id]
             if nid in parent.children:
@@ -424,6 +507,9 @@ class Diagram:
             self.root_ids.remove(nid)
         self.links = [lk for lk in self.links if lk.src_id != nid and lk.dst_id != nid]
         del self.nodes[nid]
+        for other in self.nodes.values():
+            if other.co_parent_id == nid:
+                other.co_parent_id = None
 
     def move_sibling(self, nid: str, delta: int) -> bool:
         """Reorder a node among its same-side siblings (delta = -1 right/up, +1 left/down)."""
@@ -532,8 +618,13 @@ class Diagram:
             cloned.children = [id_map[c] for c in cloned.children if c in id_map]
             if old_id == orig_root_id:
                 cloned.parent_id = None
+                cloned.co_parent_id = None
             else:
                 cloned.parent_id = id_map.get(cloned.parent_id)
+                mapped_co = id_map.get(cloned.co_parent_id) if cloned.co_parent_id else None
+                cloned.co_parent_id = (
+                    mapped_co if (mapped_co and mapped_co != cloned.parent_id and mapped_co != cloned.id) else None
+                )
                 if not cloned.is_free:
                     cloned.free_pos = None
             new_nodes[cloned.id] = cloned
@@ -601,6 +692,8 @@ class Diagram:
 
         node.is_free = False
         node.parent_id = new_parent_id
+        if new_parent_id is None or node.co_parent_id == new_parent_id:
+            node.co_parent_id = None
 
         if new_parent_id is not None:
             new_parent = self.nodes[new_parent_id]
@@ -651,15 +744,25 @@ class Diagram:
             curr = parent
         return changed
 
-    def get_node_depth(self, nid: str) -> int:
-        depth = 0
+    def get_node_depth(self, nid: str, _seen: Optional[set] = None) -> int:
         curr = self.nodes.get(nid)
-        seen = set()
-        while curr and curr.parent_id and curr.parent_id not in seen and curr.parent_id in self.nodes:
-            seen.add(curr.parent_id)
-            depth += 1
-            curr = self.nodes[curr.parent_id]
-        return depth
+        if not curr:
+            return 0
+        seen = set(_seen) if _seen is not None else set()
+        if nid in seen:
+            return 0
+        seen.add(nid)
+        d1 = (
+            1 + self.get_node_depth(curr.parent_id, seen)
+            if (curr.parent_id and curr.parent_id in self.nodes and curr.parent_id not in seen)
+            else 0
+        )
+        d2 = (
+            1 + self.get_node_depth(curr.co_parent_id, seen)
+            if (curr.co_parent_id and curr.co_parent_id in self.nodes and curr.co_parent_id not in seen)
+            else 0
+        )
+        return max(d1, d2)
 
     def apply_depth_theme(self, theme_key: str) -> None:
         if theme_key not in DEPTH_THEMES:
@@ -779,6 +882,7 @@ def create_starter_diagram(settings: Optional[DiagramSettings] = None) -> Diagra
 _TAG_COLOR_RE = re.compile(r"\[c(\d+)\]")
 _TAG_SHAPE_RE = re.compile(r"\{(rect|rounded|dashed|none)\}")
 _TAG_GRID_RE = re.compile(r"\[grid=(\d+)\]")
+_TAG_COPARENT_RE = re.compile(r"\[\+([^\]]+)\]")
 _LINK_LINE_RE = re.compile(r"^(.+?)\s*(--?>)\s*(.+?)(?:\s*:\s*(.*))?$")
 
 
@@ -796,9 +900,23 @@ def parse_outline_text(text: str, settings: Optional[DiagramSettings] = None) ->
           * 'Source -> Target : Label' (or '-->' for dashed) for custom cross-links
     """
     diag = Diagram(settings=settings)
-    stack: List[Tuple[int, str]] = []
+    stack: List[Tuple[int, str, Optional[str]]] = []
     bullet_prefixes = ("- ", "* ", "• ", "– ", "— ", "+ ")
     pending_links: List[Tuple[str, str, str, bool]] = []
+    pending_coparents: List[Tuple[str, str]] = []
+
+    def _find_node_by_title(query_t: str) -> Optional[str]:
+        qt = query_t.strip()
+        if not qt:
+            return None
+        qnorm = normalize_arabic_search(qt)
+        for nid_i, n_i in diag.nodes.items():
+            if n_i.title.replace("\n", " ").strip() == qt:
+                return nid_i
+        for nid_i, n_i in diag.nodes.items():
+            if normalize_arabic_search(n_i.title.replace("\n", " ").strip()) == qnorm:
+                return nid_i
+        return None
 
     for raw_line in text.splitlines():
         if not raw_line.strip():
@@ -825,6 +943,25 @@ def parse_outline_text(text: str, settings: Optional[DiagramSettings] = None) ->
                 if src_t and dst_t:
                     pending_links.append((src_t, dst_t, lbl, arrow_op == "-->"))
                     continue
+
+        # Dual-parent group header shorthand: "Parent1 + Parent2" when both already exist
+        if (
+            "|" not in stripped
+            and " + " in stripped
+            and not stripped.startswith("^")
+            and not _TAG_COPARENT_RE.search(stripped)
+            and not _TAG_COLOR_RE.search(stripped)
+            and not _TAG_SHAPE_RE.search(stripped)
+            and not _TAG_GRID_RE.search(stripped)
+        ):
+            left_p, right_p = stripped.split(" + ", 1)
+            p1_id = _find_node_by_title(left_p)
+            p2_id = _find_node_by_title(right_p)
+            if p1_id and p2_id and p1_id != p2_id:
+                while stack and stack[-1][0] >= indent:
+                    stack.pop()
+                stack.append((indent, p1_id, p2_id))
+                continue
 
         branch_side = "down"
         if stripped.startswith("^"):
@@ -863,6 +1000,12 @@ def parse_outline_text(text: str, settings: Optional[DiagramSettings] = None) ->
                 leaf_cols = gc
             title = _TAG_GRID_RE.sub("", title)
 
+        co_parent_title: Optional[str] = None
+        m_cp = _TAG_COPARENT_RE.search(title)
+        if m_cp:
+            co_parent_title = m_cp.group(1).strip()
+            title = _TAG_COPARENT_RE.sub("", title)
+
         title = " ".join(title.split()).replace("\\n", "\n").strip()
         if not title:
             continue
@@ -870,25 +1013,34 @@ def parse_outline_text(text: str, settings: Optional[DiagramSettings] = None) ->
         while stack and stack[-1][0] >= indent:
             stack.pop()
         parent_id = stack[-1][1] if stack else None
+        stack_co_parent_id = stack[-1][2] if stack else None
         node = diag.add_node(
             title,
             parent_id=parent_id,
+            co_parent_id=stack_co_parent_id,
             note=note,
             shape=shape,
             fill_idx=fill_idx,
             branch_side=branch_side if parent_id is not None else "down",
         )
         node.leaf_cols = leaf_cols
-        stack.append((indent, node.id))
+        if co_parent_title:
+            pending_coparents.append((node.id, co_parent_title))
+        stack.append((indent, node.id, None))
 
-    # Resolve cross-links by exact or normalized title
-    if pending_links and diag.nodes:
+    # Resolve co-parents and cross-links by exact or normalized title
+    if (pending_links or pending_coparents) and diag.nodes:
         exact_map: Dict[str, str] = {}
         norm_map: Dict[str, str] = {}
         for nid, n in diag.nodes.items():
             clean_t = n.title.replace("\n", " ").strip()
             exact_map.setdefault(clean_t, nid)
             norm_map.setdefault(normalize_arabic_search(clean_t), nid)
+
+        for cid, co_t in pending_coparents:
+            co_id = exact_map.get(co_t) or norm_map.get(normalize_arabic_search(co_t))
+            if co_id:
+                diag.set_co_parent(cid, co_id)
 
         for src_t, dst_t, lbl, is_dashed in pending_links:
             sid = exact_map.get(src_t) or norm_map.get(normalize_arabic_search(src_t))
@@ -921,6 +1073,10 @@ def diagram_to_outline_text(diagram: Diagram) -> str:
             tags.append(f"{{{node.shape}}}")
         if node.leaf_cols >= 2:
             tags.append(f"[grid={node.leaf_cols}]")
+        if node.co_parent_id and node.co_parent_id in diagram.nodes:
+            co_t = diagram.nodes[node.co_parent_id].title.replace("\n", " ").strip()
+            if co_t:
+                tags.append(f"[+{co_t}]")
         tag_str = (" " + " ".join(tags)) if tags else ""
         if node.note.strip():
             note_esc = node.note.strip().replace("\n", "\\n")
@@ -1171,15 +1327,33 @@ class LayoutEngine:
                 node.y = float(node.free_pos[1])
 
     def _layout_vertical(self, diagram: Diagram) -> None:
-        """Bidirectional vertical tidy tree: 'down' children below, 'up' children above, RTL siblings."""
+        """Bidirectional vertical tidy tree with dual-parent (co-parent) centering & RTL siblings."""
         s = diagram.settings
         subtree_w: Dict[str, float] = {}
+
+        # Collect dual-parent (shared) child groups: (frozenset({p1, p2}), side) -> [child_ids]
+        shared_groups: Dict[Tuple[frozenset, str], List[str]] = {}
+        shared_child_ids = set()
+        for c in diagram.nodes.values():
+            if (
+                not c.is_free
+                and c.parent_id in diagram.nodes
+                and c.co_parent_id in diagram.nodes
+                and c.co_parent_id != c.parent_id
+            ):
+                p1 = diagram.nodes[c.parent_id]
+                p2 = diagram.nodes[c.co_parent_id]
+                if not p1.collapsed and not p2.collapsed:
+                    side = "up" if c.branch_side == "up" else "down"
+                    key = (frozenset({p1.id, p2.id}), side)
+                    shared_groups.setdefault(key, []).append(c.id)
+                    shared_child_ids.add(c.id)
 
         def split_children(nid: str) -> Tuple[List[str], List[str]]:
             node = diagram.nodes[nid]
             if node.collapsed:
                 return ([], [])
-            valid = [c for c in node.children if c in diagram.nodes]
+            valid = [c for c in node.children if c in diagram.nodes and c not in shared_child_ids]
             down = [c for c in valid if diagram.nodes[c].branch_side != "up"]
             up = [c for c in valid if diagram.nodes[c].branch_side == "up"]
             return (down, up)
@@ -1193,7 +1367,60 @@ class LayoutEngine:
                     return False
             return True
 
+        def group_sequence(seq: List[str]) -> List[tuple]:
+            items: List[tuple] = []
+            i = 0
+            while i < len(seq):
+                if i + 1 < len(seq):
+                    a, b = seq[i], seq[i + 1]
+                    pair = frozenset({a, b})
+                    d_sh = shared_groups.get((pair, "down"), [])
+                    u_sh = shared_groups.get((pair, "up"), [])
+                    if d_sh or u_sh:
+                        items.append(("pair", a, b, d_sh, u_sh))
+                        i += 2
+                        continue
+                items.append(("single", seq[i]))
+                i += 1
+            return items
+
+        pair_meta: Dict[Tuple[str, str], Tuple[float, float, float, float, float, float]] = {}
+
+        def calc_seq_width(seq: List[str], item_gap: float) -> float:
+            items = group_sequence(seq)
+            if not items:
+                return 0.0
+            total = 0.0
+            for idx, item in enumerate(items):
+                if item[0] == "single":
+                    total += calc_width(item[1])
+                else:
+                    _, a, b, d_sh, u_sh = item
+                    total += calc_pair_width(a, b, d_sh, u_sh)
+                if idx + 1 < len(items):
+                    total += item_gap
+            return total
+
+        def calc_pair_width(a: str, b: str, d_sh: List[str], u_sh: List[str]) -> float:
+            wa = calc_width(a)
+            wb = calc_width(b)
+            a_down, a_up = split_children(a)
+            b_down, b_up = split_children(b)
+            dw_sh = calc_seq_width(d_sh, s.h_gap) if d_sh else 0.0
+            uw_sh = calc_seq_width(u_sh, s.h_gap) if u_sh else 0.0
+            gap_between = s.h_gap
+            if d_sh and (a_down or b_down):
+                gap_between = max(gap_between, dw_sh + s.h_gap)
+            if u_sh and (a_up or b_up):
+                gap_between = max(gap_between, uw_sh + s.h_gap)
+            parents_span = wa + gap_between + wb
+            pair_w = max(parents_span, dw_sh, uw_sh)
+            pair_meta[(a, b)] = (wa, wb, gap_between, pair_w, dw_sh, uw_sh)
+            return pair_w
+
         def calc_width(nid: str) -> float:
+            if nid in subtree_w:
+                return subtree_w[nid]
             node = diagram.nodes[nid]
             down, up = split_children(nid)
             w = node.total_w
@@ -1206,23 +1433,59 @@ class LayoutEngine:
                         col_widths[idx % cols] = max(col_widths[idx % cols], cw)
                     dw = sum(col_widths) + s.h_gap * (cols - 1)
                 else:
-                    dw = sum(calc_width(c) for c in down) + s.h_gap * (len(down) - 1)
+                    dw = calc_seq_width(down, s.h_gap)
                 w = max(w, dw)
             if up:
-                uw = sum(calc_width(c) for c in up) + s.h_gap * (len(up) - 1)
+                uw = calc_seq_width(up, s.h_gap)
                 w = max(w, uw)
             subtree_w[nid] = w
             return w
+
+        laid_out_shared = set()
+
+        def assign_seq(seq: List[str], center_x: float, anchor_y: float, growing_up: bool, item_gap: float) -> None:
+            items = group_sequence(seq)
+            if not items:
+                return
+            total_w = calc_seq_width(seq, item_gap)
+            cur_right = center_x + total_w / 2.0
+            for item in items:
+                if item[0] == "single":
+                    cid = item[1]
+                    cw = subtree_w[cid]
+                    assign_node(cid, cur_right - cw, anchor_y, growing_up=growing_up)
+                    cur_right -= cw + item_gap
+                else:
+                    _, a, b, d_sh, u_sh = item
+                    wa, wb, gap_between, pair_w, _dw_sh, _uw_sh = pair_meta[(a, b)]
+                    left_x = cur_right - pair_w
+                    pair_cx = left_x + pair_w / 2.0
+                    parents_span = wa + gap_between + wb
+                    a_left = pair_cx + parents_span / 2.0 - wa
+                    b_left = pair_cx - parents_span / 2.0
+                    assign_node(a, a_left, anchor_y, growing_up=growing_up)
+                    assign_node(b, b_left, anchor_y, growing_up=growing_up)
+                    na, nb = diagram.nodes[a], diagram.nodes[b]
+                    mid_x = (na.x + nb.x) / 2.0
+                    if d_sh:
+                        _, _, _, a_bot = node_visual_extents(na, "vertical")
+                        _, _, _, b_bot = node_visual_extents(nb, "vertical")
+                        assign_seq(d_sh, mid_x, max(a_bot, b_bot) + s.v_gap, growing_up=False, item_gap=s.h_gap)
+                        laid_out_shared.add((frozenset({a, b}), "down"))
+                    if u_sh:
+                        _, a_top, _, _ = node_visual_extents(na, "vertical")
+                        _, b_top, _, _ = node_visual_extents(nb, "vertical")
+                        assign_seq(u_sh, mid_x, min(a_top, b_top) - s.v_gap, growing_up=True, item_gap=s.h_gap)
+                        laid_out_shared.add((frozenset({a, b}), "up"))
+                    cur_right -= pair_w + item_gap
 
         def assign_node(nid: str, left_x: float, anchor_y: float, growing_up: bool) -> None:
             node = diagram.nodes[nid]
             w = subtree_w[nid]
             node.x = left_x + w / 2.0
             if growing_up:
-                # anchor_y is the bottom edge of this node's box
                 node.y = anchor_y - node.h / 2.0
             else:
-                # anchor_y is the top edge of this node's box
                 node.y = anchor_y + node.h / 2.0
 
             down, up = split_children(nid)
@@ -1250,27 +1513,16 @@ class LayoutEngine:
                             cur_right -= col_w + s.h_gap
                         cur_y += row_h + row_gap
                 else:
-                    down_total = sum(subtree_w[c] for c in down) + s.h_gap * (len(down) - 1)
-                    cur_right = node.x + down_total / 2.0
-                    for cid in down:
-                        cw = subtree_w[cid]
-                        assign_node(cid, cur_right - cw, child_top, growing_up=False)
-                        cur_right -= cw + s.h_gap
-                    # If only downward children exist, center parent over them cleanly
+                    assign_seq(down, node.x, child_top, growing_up=False, item_gap=s.h_gap)
                     if not up:
                         first_c = diagram.nodes[down[0]]
                         last_c = diagram.nodes[down[-1]]
                         node.x = (first_c.x + last_c.x) / 2.0
 
             if up:
-                up_total = sum(subtree_w[c] for c in up) + s.h_gap * (len(up) - 1)
-                cur_right = node.x + up_total / 2.0
                 _, ny0, _, _ = node_visual_extents(node, "vertical")
                 child_bottom = ny0 - s.v_gap
-                for cid in up:
-                    cw = subtree_w[cid]
-                    assign_node(cid, cur_right - cw, child_bottom, growing_up=True)
-                    cur_right -= cw + s.h_gap
+                assign_seq(up, node.x, child_bottom, growing_up=True, item_gap=s.h_gap)
                 if not down:
                     first_c = diagram.nodes[up[0]]
                     last_c = diagram.nodes[up[-1]]
@@ -1279,41 +1531,162 @@ class LayoutEngine:
         valid_roots = [r for r in diagram.root_ids if r in diagram.nodes]
         if not valid_roots:
             return
-        total_roots_w = sum(calc_width(r) for r in valid_roots) + s.h_gap * 2.5 * max(0, len(valid_roots) - 1)
-        cur_right = total_roots_w / 2.0
-        for rid in valid_roots:
-            rw = subtree_w[rid]
-            assign_node(rid, cur_right - rw, 0.0, growing_up=False)
-            cur_right -= rw + s.h_gap * 2.5
+        root_gap = s.h_gap * 2.5
+        calc_seq_width(valid_roots, root_gap)
+        assign_seq(valid_roots, 0.0, 0.0, growing_up=False, item_gap=root_gap)
+
+        # Lay out any remaining non-adjacent co-parent groups centered between their two parents
+        for (pair_set, side), cids in shared_groups.items():
+            if (pair_set, side) in laid_out_shared or not cids:
+                continue
+            p_ids = list(pair_set)
+            pa, pb = diagram.nodes[p_ids[0]], diagram.nodes[p_ids[1]]
+            calc_seq_width(cids, s.h_gap)
+            mid_x = (pa.x + pb.x) / 2.0
+            if side == "up":
+                _, a_top, _, _ = node_visual_extents(pa, "vertical")
+                _, b_top, _, _ = node_visual_extents(pb, "vertical")
+                assign_seq(cids, mid_x, min(a_top, b_top) - s.v_gap, growing_up=True, item_gap=s.h_gap)
+            else:
+                _, _, _, a_bot = node_visual_extents(pa, "vertical")
+                _, _, _, b_bot = node_visual_extents(pb, "vertical")
+                assign_seq(cids, mid_x, max(a_bot, b_bot) + s.v_gap, growing_up=False, item_gap=s.h_gap)
 
     def _layout_horizontal(self, diagram: Diagram) -> None:
-        """Bidirectional horizontal mushajjar: 'down' children grow LEFT, 'up' children grow RIGHT."""
+        """Bidirectional horizontal mushajjar with dual-parent (co-parent) centering."""
         s = diagram.settings
         subtree_h: Dict[str, float] = {}
         level_gap = max(s.v_gap, 56.0)
         sib_gap = max(s.h_gap * 0.8, 14.0)
 
+        shared_groups: Dict[Tuple[frozenset, str], List[str]] = {}
+        shared_child_ids = set()
+        for c in diagram.nodes.values():
+            if (
+                not c.is_free
+                and c.parent_id in diagram.nodes
+                and c.co_parent_id in diagram.nodes
+                and c.co_parent_id != c.parent_id
+            ):
+                p1 = diagram.nodes[c.parent_id]
+                p2 = diagram.nodes[c.co_parent_id]
+                if not p1.collapsed and not p2.collapsed:
+                    side = "up" if c.branch_side == "up" else "down"
+                    key = (frozenset({p1.id, p2.id}), side)
+                    shared_groups.setdefault(key, []).append(c.id)
+                    shared_child_ids.add(c.id)
+
         def split_children(nid: str) -> Tuple[List[str], List[str]]:
             node = diagram.nodes[nid]
             if node.collapsed:
                 return ([], [])
-            valid = [c for c in node.children if c in diagram.nodes]
+            valid = [c for c in node.children if c in diagram.nodes and c not in shared_child_ids]
             left = [c for c in valid if diagram.nodes[c].branch_side != "up"]
             right = [c for c in valid if diagram.nodes[c].branch_side == "up"]
             return (left, right)
 
+        def group_sequence(seq: List[str]) -> List[tuple]:
+            items: List[tuple] = []
+            i = 0
+            while i < len(seq):
+                if i + 1 < len(seq):
+                    a, b = seq[i], seq[i + 1]
+                    pair = frozenset({a, b})
+                    l_sh = shared_groups.get((pair, "down"), [])
+                    r_sh = shared_groups.get((pair, "up"), [])
+                    if l_sh or r_sh:
+                        items.append(("pair", a, b, l_sh, r_sh))
+                        i += 2
+                        continue
+                items.append(("single", seq[i]))
+                i += 1
+            return items
+
+        pair_meta: Dict[Tuple[str, str], Tuple[float, float, float, float]] = {}
+
+        def calc_seq_height(seq: List[str], item_gap: float) -> float:
+            items = group_sequence(seq)
+            if not items:
+                return 0.0
+            total = 0.0
+            for idx, item in enumerate(items):
+                if item[0] == "single":
+                    total += calc_height(item[1])
+                else:
+                    _, a, b, l_sh, r_sh = item
+                    total += calc_pair_height(a, b, l_sh, r_sh)
+                if idx + 1 < len(items):
+                    total += item_gap
+            return total
+
+        def calc_pair_height(a: str, b: str, l_sh: List[str], r_sh: List[str]) -> float:
+            ha = calc_height(a)
+            hb = calc_height(b)
+            a_left, a_right = split_children(a)
+            b_left, b_right = split_children(b)
+            lh_sh = calc_seq_height(l_sh, sib_gap) if l_sh else 0.0
+            rh_sh = calc_seq_height(r_sh, sib_gap) if r_sh else 0.0
+            gap_between = sib_gap
+            if l_sh and (a_left or b_left):
+                gap_between = max(gap_between, lh_sh + sib_gap)
+            if r_sh and (a_right or b_right):
+                gap_between = max(gap_between, rh_sh + sib_gap)
+            parents_span = ha + gap_between + hb
+            pair_h = max(parents_span, lh_sh, rh_sh)
+            pair_meta[(a, b)] = (ha, hb, gap_between, pair_h)
+            return pair_h
+
         def calc_height(nid: str) -> float:
+            if nid in subtree_h:
+                return subtree_h[nid]
             node = diagram.nodes[nid]
             left, right = split_children(nid)
             h = node.total_h
             if left:
-                lh = sum(calc_height(c) for c in left) + sib_gap * (len(left) - 1)
+                lh = calc_seq_height(left, sib_gap)
                 h = max(h, lh)
             if right:
-                rh = sum(calc_height(c) for c in right) + sib_gap * (len(right) - 1)
+                rh = calc_seq_height(right, sib_gap)
                 h = max(h, rh)
             subtree_h[nid] = h
             return h
+
+        laid_out_shared = set()
+
+        def assign_seq(seq: List[str], anchor_x: float, center_y: float, growing_right: bool, item_gap: float) -> None:
+            items = group_sequence(seq)
+            if not items:
+                return
+            total_h = calc_seq_height(seq, item_gap)
+            cur_top = center_y - total_h / 2.0
+            for item in items:
+                if item[0] == "single":
+                    cid = item[1]
+                    ch = subtree_h[cid]
+                    assign_node(cid, anchor_x, cur_top, growing_right=growing_right)
+                    cur_top += ch + item_gap
+                else:
+                    _, a, b, l_sh, r_sh = item
+                    ha, hb, gap_between, pair_h = pair_meta[(a, b)]
+                    pair_cy = cur_top + pair_h / 2.0
+                    parents_span = ha + gap_between + hb
+                    a_top = pair_cy - parents_span / 2.0
+                    b_top = a_top + ha + gap_between
+                    assign_node(a, anchor_x, a_top, growing_right=growing_right)
+                    assign_node(b, anchor_x, b_top, growing_right=growing_right)
+                    na, nb = diagram.nodes[a], diagram.nodes[b]
+                    mid_y = (na.y + nb.y) / 2.0
+                    if l_sh:
+                        a_nx0, _, _, _ = node_visual_extents(na, "horizontal")
+                        b_nx0, _, _, _ = node_visual_extents(nb, "horizontal")
+                        assign_seq(l_sh, min(a_nx0, b_nx0) - level_gap, mid_y, growing_right=False, item_gap=sib_gap)
+                        laid_out_shared.add((frozenset({a, b}), "down"))
+                    if r_sh:
+                        _, _, a_nx1, _ = node_visual_extents(na, "horizontal")
+                        _, _, b_nx1, _ = node_visual_extents(nb, "horizontal")
+                        assign_seq(r_sh, max(a_nx1, b_nx1) + level_gap, mid_y, growing_right=True, item_gap=sib_gap)
+                        laid_out_shared.add((frozenset({a, b}), "up"))
+                    cur_top += pair_h + item_gap
 
         def assign_node(nid: str, anchor_x: float, top_y: float, growing_right: bool) -> None:
             node = diagram.nodes[nid]
@@ -1327,28 +1700,18 @@ class LayoutEngine:
             left, right = split_children(nid)
 
             if left:
-                left_total = sum(subtree_h[c] for c in left) + sib_gap * (len(left) - 1)
-                cur_top = node.y - left_total / 2.0
                 nx0, _, _, _ = node_visual_extents(node, "horizontal")
                 child_right = nx0 - level_gap
-                for cid in left:
-                    ch = subtree_h[cid]
-                    assign_node(cid, child_right, cur_top, growing_right=False)
-                    cur_top += ch + sib_gap
+                assign_seq(left, child_right, node.y, growing_right=False, item_gap=sib_gap)
                 if not right:
                     first_c = diagram.nodes[left[0]]
                     last_c = diagram.nodes[left[-1]]
                     node.y = (first_c.y + last_c.y) / 2.0
 
             if right:
-                right_total = sum(subtree_h[c] for c in right) + sib_gap * (len(right) - 1)
-                cur_top = node.y - right_total / 2.0
                 _, _, nx1, _ = node_visual_extents(node, "horizontal")
                 child_left = nx1 + level_gap
-                for cid in right:
-                    ch = subtree_h[cid]
-                    assign_node(cid, child_left, cur_top, growing_right=True)
-                    cur_top += ch + sib_gap
+                assign_seq(right, child_left, node.y, growing_right=True, item_gap=sib_gap)
                 if not left:
                     first_c = diagram.nodes[right[0]]
                     last_c = diagram.nodes[right[-1]]
@@ -1357,11 +1720,25 @@ class LayoutEngine:
         valid_roots = [r for r in diagram.root_ids if r in diagram.nodes]
         if not valid_roots:
             return
-        cur_top = 0.0
-        for rid in valid_roots:
-            rh = calc_height(rid)
-            assign_node(rid, 0.0, cur_top, growing_right=False)
-            cur_top += rh + sib_gap * 3.0
+        root_gap = sib_gap * 3.0
+        total_h = calc_seq_height(valid_roots, root_gap)
+        assign_seq(valid_roots, 0.0, total_h / 2.0, growing_right=False, item_gap=root_gap)
+
+        for (pair_set, side), cids in shared_groups.items():
+            if (pair_set, side) in laid_out_shared or not cids:
+                continue
+            p_ids = list(pair_set)
+            pa, pb = diagram.nodes[p_ids[0]], diagram.nodes[p_ids[1]]
+            calc_seq_height(cids, sib_gap)
+            mid_y = (pa.y + pb.y) / 2.0
+            if side == "up":
+                _, _, a_nx1, _ = node_visual_extents(pa, "horizontal")
+                _, _, b_nx1, _ = node_visual_extents(pb, "horizontal")
+                assign_seq(cids, max(a_nx1, b_nx1) + level_gap, mid_y, growing_right=True, item_gap=sib_gap)
+            else:
+                a_nx0, _, _, _ = node_visual_extents(pa, "horizontal")
+                b_nx0, _, _, _ = node_visual_extents(pb, "horizontal")
+                assign_seq(cids, min(a_nx0, b_nx0) - level_gap, mid_y, growing_right=False, item_gap=sib_gap)
 
     def get_bounds(self, diagram: Diagram, margin: float = 40.0) -> Tuple[float, float, float, float]:
         if not diagram.nodes:
@@ -1609,10 +1986,43 @@ class DiagramRenderer:
 
     def _draw_all_tree_branches(self, cr: cairo.Context, diagram: Diagram, fg: Tuple[float, float, float]) -> None:
         s = diagram.settings
+        dual_groups: Dict[Tuple[frozenset, bool], Tuple[Node, Node, List[Node]]] = {}
+        dual_child_ids = set()
+
+        for child in diagram.nodes.values():
+            if (
+                not child.is_free
+                and child.parent_id in diagram.nodes
+                and child.co_parent_id in diagram.nodes
+                and child.co_parent_id != child.parent_id
+                and diagram.is_node_visible(child.id)
+            ):
+                p1 = diagram.nodes[child.parent_id]
+                p2 = diagram.nodes[child.co_parent_id]
+                if (
+                    diagram.is_node_visible(p1.id)
+                    and diagram.is_node_visible(p2.id)
+                    and not p1.collapsed
+                    and not p2.collapsed
+                ):
+                    if s.direction == "vertical":
+                        side_flag = child.y < (p1.y + p2.y) / 2.0  # upward
+                    else:
+                        side_flag = child.x > (p1.x + p2.x) / 2.0  # rightward
+                    key = (frozenset({p1.id, p2.id}), side_flag)
+                    if key not in dual_groups:
+                        dual_groups[key] = (p1, p2, [])
+                    dual_groups[key][2].append(child)
+                    dual_child_ids.add(child.id)
+
         for parent in diagram.nodes.values():
             if parent.collapsed or not diagram.is_node_visible(parent.id):
                 continue
-            valid_children = [diagram.nodes[c] for c in parent.children if c in diagram.nodes]
+            valid_children = [
+                diagram.nodes[c]
+                for c in parent.children
+                if c in diagram.nodes and c not in dual_child_ids
+            ]
             if not valid_children:
                 continue
             # If leaf_cols grid is active on vertical layout, draw clean direct orthogonal/curved connectors
@@ -1626,8 +2036,6 @@ class DiagramRenderer:
                 continue
             if s.connector == "orthogonal":
                 if s.direction == "vertical":
-                    # Dynamically split by actual vertical position so both upward branches AND freely-dragged
-                    # nodes above the parent route cleanly from the parent's top edge!
                     above = [c for c in valid_children if c.y < parent.y]
                     below = [c for c in valid_children if c.y >= parent.y]
                     if below:
@@ -1644,6 +2052,325 @@ class DiagramRenderer:
             else:
                 for child in valid_children:
                     self._draw_single_branch(cr, diagram, parent, child, fg)
+
+        # Draw all dual-parent (co-parent) merged branches
+        for (_pair_set, side_flag), (p1, p2, children) in dual_groups.items():
+            if s.connector == "orthogonal":
+                if s.direction == "vertical":
+                    self._draw_dual_orthogonal_vertical(cr, diagram, p1, p2, children, fg, upward=side_flag)
+                else:
+                    self._draw_dual_orthogonal_horizontal(cr, diagram, p1, p2, children, fg, rightward=side_flag)
+            else:
+                self._draw_dual_non_orthogonal(cr, diagram, p1, p2, children, fg, side_flag=side_flag)
+
+    def _draw_dual_orthogonal_vertical(
+        self,
+        cr: cairo.Context,
+        diagram: Diagram,
+        p1: Node,
+        p2: Node,
+        children: List[Node],
+        fg: Tuple[float, float, float],
+        upward: bool,
+    ) -> None:
+        s = diagram.settings
+        is_root = (p1.parent_id is None) or (p2.parent_id is None)
+        base_lw = s.line_width * (1.20 if is_root else 1.0)
+        rng = random.Random((p1.seed ^ p2.seed) + (377 if upward else 277))
+
+        # Order parents left-to-right for clean geometry
+        pa, pb = (p1, p2) if p1.x <= p2.x else (p2, p1)
+
+        cr.save()
+        cr.set_source_rgb(*fg)
+        cr.set_line_width(base_lw)
+
+        _, pa_ny0, _, pa_ny1 = node_visual_extents(pa, "vertical")
+        _, pb_ny0, _, pb_ny1 = node_visual_extents(pb, "vertical")
+        if upward:
+            pa_y = pa_ny0 - (3.0 if (pa.note.strip() and pa.branch_side == "up") else 0.0)
+            pb_y = pb_ny0 - (3.0 if (pb.note.strip() and pb.branch_side == "up") else 0.0)
+            child_anchors = []
+            for c in children:
+                _, _, _, c_ny1 = node_visual_extents(c, "vertical")
+                cy = c_ny1 + (3.0 if (c.note.strip() and c.branch_side != "up") else 0.0)
+                child_anchors.append((c, c.x, cy))
+            p_edge = min(pa_y, pb_y)
+            c_edge = max(cy for _, _, cy in child_anchors)
+            span = p_edge - c_edge
+            mid_x = (pa.x + pb.x) / 2.0
+            single_aligned = len(child_anchors) == 1 and abs(child_anchors[0][1] - mid_x) < 1.5
+            if single_aligned:
+                merge_y = p_edge - span * 0.48 if span > 14.0 else p_edge - 16.0
+                bus_y = merge_y
+            else:
+                merge_y = p_edge - span * 0.34 if span > 18.0 else p_edge - 12.0
+                bus_y = p_edge - span * 0.68 if span > 18.0 else merge_y - 12.0
+        else:
+            pa_y = pa_ny1 + (3.0 if (pa.note.strip() and pa.branch_side != "up") else 0.0)
+            pb_y = pb_ny1 + (3.0 if (pb.note.strip() and pb.branch_side != "up") else 0.0)
+            child_anchors = []
+            for c in children:
+                _, c_ny0, _, _ = node_visual_extents(c, "vertical")
+                cy = c_ny0 - (3.0 if (c.note.strip() and c.branch_side == "up") else 0.0)
+                child_anchors.append((c, c.x, cy))
+            p_edge = max(pa_y, pb_y)
+            c_edge = min(cy for _, _, cy in child_anchors)
+            span = c_edge - p_edge
+            mid_x = (pa.x + pb.x) / 2.0
+            single_aligned = len(child_anchors) == 1 and abs(child_anchors[0][1] - mid_x) < 1.5
+            if single_aligned:
+                merge_y = p_edge + span * 0.48 if span > 14.0 else p_edge + 16.0
+                bus_y = merge_y
+            else:
+                merge_y = p_edge + span * 0.34 if span > 18.0 else p_edge + 12.0
+                bus_y = p_edge + span * 0.68 if span > 18.0 else merge_y + 12.0
+
+        r = 7.5
+        # Merge elbows from both parents into (mid_x, merge_y)
+        for px, py in ((pa.x, pa_y), (pb.x, pb_y)):
+            if abs(px - mid_x) < 1.5:
+                self._stroke_segment(cr, px, py, mid_x, merge_y, s.style == "sketchy", rng, amp=0.7)
+            else:
+                hdir = 1.0 if mid_x > px else -1.0
+                vdir = 1.0 if merge_y >= py else -1.0
+                rad = min(r, abs(mid_x - px) * 0.45, max(2.0, abs(merge_y - py) * 0.45))
+                if s.style == "sketchy":
+                    self._stroke_sketchy_elbow(
+                        cr, px, py, mid_x, merge_y, horizontal_first=False, radius=rad, rng=rng
+                    )
+                else:
+                    cr.new_path()
+                    cr.move_to(px, py)
+                    cr.line_to(px, merge_y - vdir * rad)
+                    cr.curve_to(px, merge_y, px, merge_y, px + hdir * rad, merge_y)
+                    cr.line_to(mid_x, merge_y)
+                    cr.stroke()
+
+        # Central stem from merge bar to child distribution bus
+        if abs(bus_y - merge_y) > 0.5:
+            self._stroke_segment(cr, mid_x, merge_y, mid_x, bus_y, s.style == "sketchy", rng, amp=0.7)
+
+        # Distribution elbows from (mid_x, bus_y) to each shared child
+        for _child, cx, cy in child_anchors:
+            if abs(cx - mid_x) < 1.5:
+                self._stroke_segment(cr, mid_x, bus_y, cx, cy, s.style == "sketchy", rng, amp=0.7)
+            else:
+                direction = 1.0 if cx > mid_x else -1.0
+                vdir = 1.0 if cy >= bus_y else -1.0
+                rad = min(r, abs(cx - mid_x) * 0.45, max(2.0, abs(cy - bus_y) * 0.45))
+                if s.style == "sketchy":
+                    self._stroke_sketchy_elbow(
+                        cr, mid_x, bus_y, cx, cy, horizontal_first=True, radius=rad, rng=rng
+                    )
+                else:
+                    cr.new_path()
+                    cr.move_to(mid_x, bus_y)
+                    cr.line_to(cx - direction * rad, bus_y)
+                    cr.curve_to(cx, bus_y, cx, bus_y, cx, bus_y + vdir * rad)
+                    cr.line_to(cx, cy)
+                    cr.stroke()
+
+            if s.show_arrows:
+                self._draw_arrowhead(cr, cx, cy + (10.0 if upward else -10.0), cx, cy, size=8.0)
+
+        cr.restore()
+
+    def _draw_dual_orthogonal_horizontal(
+        self,
+        cr: cairo.Context,
+        diagram: Diagram,
+        p1: Node,
+        p2: Node,
+        children: List[Node],
+        fg: Tuple[float, float, float],
+        rightward: bool,
+    ) -> None:
+        s = diagram.settings
+        is_root = (p1.parent_id is None) or (p2.parent_id is None)
+        base_lw = s.line_width * (1.20 if is_root else 1.0)
+        rng = random.Random((p1.seed ^ p2.seed) + (477 if rightward else 327))
+
+        pa, pb = (p1, p2) if p1.y <= p2.y else (p2, p1)
+
+        cr.save()
+        cr.set_source_rgb(*fg)
+        cr.set_line_width(base_lw)
+
+        pa_nx0, _, pa_nx1, _ = node_visual_extents(pa, "horizontal")
+        pb_nx0, _, pb_nx1, _ = node_visual_extents(pb, "horizontal")
+        if rightward:
+            pa_x = pa_nx1 + (3.0 if (pa.note.strip() and pa.branch_side == "up") else 0.0)
+            pb_x = pb_nx1 + (3.0 if (pb.note.strip() and pb.branch_side == "up") else 0.0)
+            child_anchors = []
+            for c in children:
+                c_nx0, _, _, _ = node_visual_extents(c, "horizontal")
+                cx = c_nx0 - (3.0 if (c.note.strip() and c.branch_side != "up") else 0.0)
+                child_anchors.append((c, cx, c.y))
+            p_edge = max(pa_x, pb_x)
+            c_edge = min(cx for _, cx, _ in child_anchors)
+            span = c_edge - p_edge
+            mid_y = (pa.y + pb.y) / 2.0
+            single_aligned = len(child_anchors) == 1 and abs(child_anchors[0][2] - mid_y) < 1.5
+            if single_aligned:
+                merge_x = p_edge + span * 0.48 if span > 14.0 else p_edge + 16.0
+                bus_x = merge_x
+            else:
+                merge_x = p_edge + span * 0.34 if span > 18.0 else p_edge + 12.0
+                bus_x = p_edge + span * 0.68 if span > 18.0 else merge_x + 12.0
+        else:
+            pa_x = pa_nx0 - (3.0 if (pa.note.strip() and pa.branch_side != "up") else 0.0)
+            pb_x = pb_nx0 - (3.0 if (pb.note.strip() and pb.branch_side != "up") else 0.0)
+            child_anchors = []
+            for c in children:
+                _, _, c_nx1, _ = node_visual_extents(c, "horizontal")
+                cx = c_nx1 + (3.0 if (c.note.strip() and c.branch_side == "up") else 0.0)
+                child_anchors.append((c, cx, c.y))
+            p_edge = min(pa_x, pb_x)
+            c_edge = max(cx for _, cx, _ in child_anchors)
+            span = p_edge - c_edge
+            mid_y = (pa.y + pb.y) / 2.0
+            single_aligned = len(child_anchors) == 1 and abs(child_anchors[0][2] - mid_y) < 1.5
+            if single_aligned:
+                merge_x = p_edge - span * 0.48 if span > 14.0 else p_edge - 16.0
+                bus_x = merge_x
+            else:
+                merge_x = p_edge - span * 0.34 if span > 18.0 else p_edge - 12.0
+                bus_x = p_edge - span * 0.68 if span > 18.0 else merge_x - 12.0
+
+        r = 7.5
+        for px, py in ((pa_x, pa.y), (pb_x, pb.y)):
+            if abs(py - mid_y) < 1.5:
+                self._stroke_segment(cr, px, py, merge_x, mid_y, s.style == "sketchy", rng, amp=0.7)
+            else:
+                hdir = 1.0 if merge_x >= px else -1.0
+                vdir = 1.0 if mid_y > py else -1.0
+                rad = min(r, abs(mid_y - py) * 0.45, max(2.0, abs(merge_x - px) * 0.45))
+                if s.style == "sketchy":
+                    self._stroke_sketchy_elbow(
+                        cr, px, py, merge_x, mid_y, horizontal_first=True, radius=rad, rng=rng
+                    )
+                else:
+                    cr.new_path()
+                    cr.move_to(px, py)
+                    cr.line_to(merge_x - hdir * rad, py)
+                    cr.curve_to(merge_x, py, merge_x, py, merge_x, py + vdir * rad)
+                    cr.line_to(merge_x, mid_y)
+                    cr.stroke()
+
+        if abs(bus_x - merge_x) > 0.5:
+            self._stroke_segment(cr, merge_x, mid_y, bus_x, mid_y, s.style == "sketchy", rng, amp=0.7)
+
+        for _child, cx, cy in child_anchors:
+            if abs(cy - mid_y) < 1.5:
+                self._stroke_segment(cr, bus_x, mid_y, cx, cy, s.style == "sketchy", rng, amp=0.7)
+            else:
+                vdir = 1.0 if cy > mid_y else -1.0
+                hdir = 1.0 if cx >= bus_x else -1.0
+                rad = min(r, abs(cy - mid_y) * 0.45, max(2.0, abs(cx - bus_x) * 0.45))
+                if s.style == "sketchy":
+                    self._stroke_sketchy_elbow(
+                        cr, bus_x, mid_y, cx, cy, horizontal_first=False, radius=rad, rng=rng
+                    )
+                else:
+                    cr.new_path()
+                    cr.move_to(bus_x, mid_y)
+                    cr.line_to(bus_x, cy - vdir * rad)
+                    cr.curve_to(bus_x, cy, bus_x, cy, bus_x + hdir * rad, cy)
+                    cr.line_to(cx, cy)
+                    cr.stroke()
+
+            if s.show_arrows:
+                self._draw_arrowhead(cr, cx + (-10.0 if rightward else 10.0), cy, cx, cy, size=8.0)
+
+        cr.restore()
+
+    def _draw_dual_non_orthogonal(
+        self,
+        cr: cairo.Context,
+        diagram: Diagram,
+        p1: Node,
+        p2: Node,
+        children: List[Node],
+        fg: Tuple[float, float, float],
+        side_flag: bool,
+    ) -> None:
+        s = diagram.settings
+        rng = random.Random((p1.seed ^ p2.seed) + 91)
+        cr.save()
+        cr.set_source_rgb(*fg)
+        cr.set_line_width(s.line_width)
+
+        if s.direction == "vertical":
+            upward = side_flag
+            p1_y = (p1.y - p1.h / 2.0) if upward else (p1.y + p1.h / 2.0)
+            p2_y = (p2.y - p2.h / 2.0) if upward else (p2.y + p2.h / 2.0)
+            c_pts = [(c.x, (c.y + c.h / 2.0) if upward else (c.y - c.h / 2.0)) for c in children]
+            jx = (p1.x + p2.x) / 2.0
+            p_edge = min(p1_y, p2_y) if upward else max(p1_y, p2_y)
+            c_edge = max(y for _, y in c_pts) if upward else min(y for _, y in c_pts)
+            jy = (p_edge + c_edge) / 2.0
+            for px, py in ((p1.x, p1_y), (p2.x, p2_y)):
+                if s.connector == "curved":
+                    my = (py + jy) / 2.0
+                    cr.move_to(px, py)
+                    cr.curve_to(px, my, jx, my, jx, jy)
+                    cr.stroke()
+                else:
+                    self._stroke_segment(cr, px, py, jx, jy, s.style == "sketchy", rng, amp=0.9)
+            for cx, cy in c_pts:
+                if s.connector == "curved":
+                    my = (jy + cy) / 2.0
+                    cr.move_to(jx, jy)
+                    cr.curve_to(jx, my, cx, my, cx, cy)
+                    cr.stroke()
+                else:
+                    self._stroke_segment(cr, jx, jy, cx, cy, s.style == "sketchy", rng, amp=0.9)
+                if s.show_arrows:
+                    self._draw_arrowhead(
+                        cr,
+                        jx if s.connector == "straight" else cx,
+                        jy if s.connector == "straight" else (cy + (12 if upward else -12)),
+                        cx,
+                        cy,
+                        8.0,
+                    )
+        else:
+            rightward = side_flag
+            p1_x = (p1.x + p1.w / 2.0) if rightward else (p1.x - p1.w / 2.0)
+            p2_x = (p2.x + p2.w / 2.0) if rightward else (p2.x - p2.w / 2.0)
+            c_pts = [((c.x - c.w / 2.0) if rightward else (c.x + c.w / 2.0), c.y) for c in children]
+            jy = (p1.y + p2.y) / 2.0
+            p_edge = max(p1_x, p2_x) if rightward else min(p1_x, p2_x)
+            c_edge = min(x for x, _ in c_pts) if rightward else max(x for x, _ in c_pts)
+            jx = (p_edge + c_edge) / 2.0
+            for px, py in ((p1_x, p1.y), (p2_x, p2.y)):
+                if s.connector == "curved":
+                    mx = (px + jx) / 2.0
+                    cr.move_to(px, py)
+                    cr.curve_to(mx, py, mx, jy, jx, jy)
+                    cr.stroke()
+                else:
+                    self._stroke_segment(cr, px, py, jx, jy, s.style == "sketchy", rng, amp=0.9)
+            for cx, cy in c_pts:
+                if s.connector == "curved":
+                    mx = (jx + cx) / 2.0
+                    cr.move_to(jx, jy)
+                    cr.curve_to(mx, jy, mx, cy, cx, cy)
+                    cr.stroke()
+                else:
+                    self._stroke_segment(cr, jx, jy, cx, cy, s.style == "sketchy", rng, amp=0.9)
+                if s.show_arrows:
+                    self._draw_arrowhead(
+                        cr,
+                        jx if s.connector == "straight" else (cx + (-12 if rightward else 12)),
+                        jy if s.connector == "straight" else cy,
+                        cx,
+                        cy,
+                        8.0,
+                    )
+
+        cr.restore()
 
     def _draw_grid_branches_vertical(
         self,
@@ -2893,6 +3620,7 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             self.connect_mode: bool = False
             self.connect_src_id: Optional[str] = None
             self.reparent_src_id: Optional[str] = None
+            self.coparent_src_id: Optional[str] = None
             self._node_clipboard: Optional[dict] = None
             self.dark_canvas: bool = bool(self.user_config.get("dark_canvas", True))
             self._updating_ui: bool = False
@@ -3303,7 +4031,7 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
 
             # Node quick actions
             act_row1 = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-            b_child = Gtk.Button(label="+ فرع ↓", hexpand=True, tooltip_text="إضافة فرع للأسفل")
+            b_child = Gtk.Button(label="+ فرع ↓", hexpand=True, tooltip_text="إضافة فرع للأسفل (أو فرع مشترك عند تحديد أصلين بـ Ctrl+نقرة)")
             b_child.connect("clicked", lambda *_: self.add_child_to_selected(side="down"))
             b_up = Gtk.Button(label="+ فرع ↑", hexpand=True, tooltip_text="إضافة فرع للأعلى (Shift+Tab)")
             b_up.connect("clicked", lambda *_: self.add_child_to_selected(side="up"))
@@ -3334,6 +4062,27 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             self.dd_side.connect("notify::selected", self._on_branch_side_changed)
             side_row.append(self.dd_side)
             box.append(side_row)
+
+            # Second parent (co-parent / فرع مشترك لأصلين)
+            coparent_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            self.lbl_coparent = Gtk.Label(label="الأصل الثاني: لا يوجد", xalign=0.0, hexpand=True)
+            self.lbl_coparent.set_ellipsize(Pango.EllipsizeMode.END)
+            coparent_row.append(self.lbl_coparent)
+            self.btn_set_coparent = Gtk.Button(
+                label="ربط",
+                tooltip_text="اختيار أصل ثانٍ لهذا الفرع ليكون مشتركاً بين أصلين",
+            )
+            self.btn_set_coparent.connect(
+                "clicked", lambda *_: self._start_coparent_mode(self.selected_id) if self.selected_id else None
+            )
+            coparent_row.append(self.btn_set_coparent)
+            self.btn_clear_coparent = Gtk.Button(
+                label="فك",
+                tooltip_text="إزالة الارتباط بالأصل الثاني",
+            )
+            self.btn_clear_coparent.connect("clicked", lambda *_: self._clear_selected_coparent())
+            coparent_row.append(self.btn_clear_coparent)
+            box.append(coparent_row)
 
             shape_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             shape_row.append(Gtk.Label(label="شكل الإطار:", xalign=0.0, hexpand=True))
@@ -3660,6 +4409,9 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
 
             if hit_id and hit_id in self.diagram.nodes:
                 node = self.diagram.nodes[hit_id]
+                if len(self.selected_ids) == 2 and hit_id in self.selected_ids:
+                    add_item("+ إضافة فرع مشترك للأصلين ↓", lambda: self.add_shared_child_to_selected(side="down"))
+                    add_item("+ إضافة فرع مشترك للأصلين ↑", lambda: self.add_shared_child_to_selected(side="up"))
                 add_item("تعديل النص والأمثلة", lambda: self._open_edit_popover(hit_id))
                 add_item("+ إضافة فرع للأسفل ↓", lambda: self.add_child_to_selected(side="down"))
                 add_item("+ إضافة فرع للأعلى ↑", lambda: self.add_child_to_selected(side="up"))
@@ -3678,12 +4430,19 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                 if self._node_clipboard is not None:
                     add_item("لصق الفرع هنا (Ctrl+V)", self.paste_subtree_to_selected)
                 add_item("نقل إلى أب آخر", lambda nid=hit_id: self._start_reparent_mode(nid))
+                if node.parent_id is not None and not node.is_free:
+                    if node.co_parent_id and node.co_parent_id in self.diagram.nodes:
+                        add_item("تغيير الأصل الثاني", lambda nid=hit_id: self._start_coparent_mode(nid))
+                        add_item("فك الارتباط بالأصل الثاني", self._clear_selected_coparent)
+                    else:
+                        add_item("ربط بأصل ثانٍ (فرع مشترك)", lambda nid=hit_id: self._start_coparent_mode(nid))
                 if (not node.is_free) and (node.free_pos is not None):
                     add_item("إعادة للمحاذاة التلقائية", self._release_selected_free)
                 add_item(
                     "ربط بسهم مع مربع آخر",
                     lambda: (
                         setattr(self, "reparent_src_id", None),
+                        setattr(self, "coparent_src_id", None),
                         self.btn_connect.set_active(True),
                         setattr(self, "connect_src_id", hit_id),
                         self.canvas.queue_draw(),
@@ -3822,7 +4581,7 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                 hover_id=self.hover_id,
                 selected_link_id=self.selected_link_id,
                 hover_link_id=self.hover_link_id,
-                connect_src_id=self.connect_src_id or self.reparent_src_id,
+                connect_src_id=self.connect_src_id or self.reparent_src_id or self.coparent_src_id,
                 guides=self._active_guides,
                 show_page_frame=True,
                 marquee_rect=m_rect,
@@ -3862,12 +4621,16 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             if btn == 3:
                 if hit:
                     self.selected_id = hit
+                    if hit not in self.selected_ids or len(self.selected_ids) < 2:
+                        self.selected_ids = {hit}
                     self.selected_link_id = None
                 elif hit_link:
                     self.selected_id = None
+                    self.selected_ids = set()
                     self.selected_link_id = hit_link
                 else:
                     self.selected_id = None
+                    self.selected_ids = set()
                     self.selected_link_id = None
                 self._sync_inspector()
                 self.canvas.queue_draw()
@@ -3893,6 +4656,34 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                         self.canvas.queue_draw()
                 else:
                     self._update_status("انقر على مربع آخر ليكون الأب الجديد (أو اضغط Esc للإلغاء)")
+                return
+
+            if self.coparent_src_id is not None:
+                if hit:
+                    src_id = self.coparent_src_id
+                    src_node = self.diagram.nodes.get(src_id)
+                    if (
+                        src_node is None
+                        or hit == src_id
+                        or hit == src_node.parent_id
+                        or hit in self.diagram.collect_subtree_ids(src_id)
+                    ):
+                        self._update_status("اختر مربعاً آخر غير الأصل الأول وغير فروعه ليكون الأصل الثاني (Esc للإلغاء)")
+                        return
+                    self._push_undo()
+                    if self.diagram.set_co_parent(src_id, hit):
+                        self.selected_id = src_id
+                        self.selected_ids = {src_id}
+                        self.selected_link_id = None
+                        self.coparent_src_id = None
+                        self._relayout_and_redraw()
+                        self._sync_inspector()
+                        self._update_status("تم ربط المربع بالأصل الثاني (فرع مشترك)")
+                    else:
+                        self.coparent_src_id = None
+                        self.canvas.queue_draw()
+                else:
+                    self._update_status("انقر على المربع الذي سيكون الأصل الثاني (أو اضغط Esc للإلغاء)")
                 return
 
             if self.connect_mode:
@@ -4124,6 +4915,7 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             if name == "Escape":
                 self.connect_src_id = None
                 self.reparent_src_id = None
+                self.coparent_src_id = None
                 self.btn_connect.set_active(False)
                 self._update_status("تم الإلغاء")
                 self.canvas.queue_draw()
@@ -4345,12 +5137,57 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             if nid not in self.diagram.nodes:
                 return
             self.connect_src_id = None
+            self.coparent_src_id = None
             if self.btn_connect.get_active():
                 self.btn_connect.set_active(False)
             self.reparent_src_id = nid
             title = self.diagram.nodes[nid].title.splitlines()[0] if self.diagram.nodes[nid].title else "المربع"
             self._update_status(f"وضع النقل: انقر على المربع الأب الجديد لنقل «{title}» إليه (أو Esc للإلغاء)")
             self.canvas.queue_draw()
+
+        def _start_coparent_mode(self, nid: str) -> None:
+            if nid not in self.diagram.nodes:
+                return
+            node = self.diagram.nodes[nid]
+            if node.is_free or node.parent_id is None:
+                self._update_status("يجب أن يكون للمربع أصل أول قبل ربطه بأصل ثانٍ")
+                return
+            self.connect_src_id = None
+            self.reparent_src_id = None
+            if self.btn_connect.get_active():
+                self.btn_connect.set_active(False)
+            self.coparent_src_id = nid
+            title = node.title.splitlines()[0] if node.title else "المربع"
+            self._update_status(f"وضع الأصل الثاني: انقر على الأصل الثاني لـ «{title}» (أو Esc للإلغاء)")
+            self.canvas.queue_draw()
+
+        def _clear_selected_coparent(self) -> None:
+            if not self.selected_id or self.selected_id not in self.diagram.nodes:
+                return
+            node = self.diagram.nodes[self.selected_id]
+            if not node.co_parent_id:
+                return
+            self._push_undo()
+            self.diagram.set_co_parent(node.id, None)
+            self._relayout_and_redraw()
+            self._sync_inspector()
+            self._update_status("تم فك الارتباط بالأصل الثاني")
+
+        def add_shared_child_to_selected(self, side: Optional[str] = None) -> None:
+            valid = [nid for nid in self.selected_ids if nid in self.diagram.nodes and not self.diagram.nodes[nid].is_free]
+            if len(valid) != 2:
+                self._update_status("حدّد أصلين اثنين (بـ Ctrl+نقرة) لإضافة فرع مشترك بينهما")
+                return
+            self._push_undo()
+            node = self.diagram.add_shared_child(valid[0], valid[1], title="فرع مشترك", branch_side=side)
+            if node is None:
+                return
+            self.selected_id = node.id
+            self.selected_ids = {node.id}
+            self._relayout_and_redraw()
+            self._sync_inspector()
+            self._open_edit_popover(node.id)
+            self._update_status("تمت إضافة فرع مشترك للأصلين — اضغط Shift+Enter لإضافة نظير مشترك آخر")
 
         def copy_diagram_to_clipboard(
             self, bg_mode: Optional[str] = None, fmt: Optional[str] = None
@@ -4405,6 +5242,10 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                 self._update_status(f"تعذّر نسخ الصورة إلى الحافظة: {exc}")
 
         def add_child_to_selected(self, side: Optional[str] = None) -> None:
+            valid_sel = [nid for nid in self.selected_ids if nid in self.diagram.nodes and not self.diagram.nodes[nid].is_free]
+            if len(valid_sel) == 2:
+                self.add_shared_child_to_selected(side=side)
+                return
             self._push_undo()
             parent_id = (
                 self.selected_id
@@ -4413,6 +5254,7 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             )
             node = self.diagram.add_node("فرع جديد", parent_id=parent_id, branch_side=side)
             self.selected_id = node.id
+            self.selected_ids = {node.id}
             self._relayout_and_redraw()
             self._sync_inspector()
             self._open_edit_popover(node.id)
@@ -4426,8 +5268,14 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                 self.add_free_box()
                 return
             self._push_undo()
-            node = self.diagram.add_node("عنصر جديد", parent_id=sel.parent_id, branch_side=sel.branch_side)
+            node = self.diagram.add_node(
+                "عنصر جديد",
+                parent_id=sel.parent_id,
+                co_parent_id=sel.co_parent_id,
+                branch_side=sel.branch_side,
+            )
             self.selected_id = node.id
+            self.selected_ids = {node.id}
             self._relayout_and_redraw()
             self._sync_inspector()
             self._open_edit_popover(node.id)
@@ -4553,6 +5401,20 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                 self.btn_toggle_collapse.set_label(
                     "فتح الفروع المطوية (Space)" if node.collapsed else "طيّ فروع هذا المربع (Space)"
                 )
+                has_parent = (node.parent_id is not None) and (not node.is_free)
+                co_node = (
+                    self.diagram.nodes.get(node.co_parent_id)
+                    if (node.co_parent_id and node.co_parent_id in self.diagram.nodes)
+                    else None
+                )
+                if co_node is not None:
+                    co_name = co_node.title.splitlines()[0] if co_node.title else "مربع"
+                    self.lbl_coparent.set_text(f"الأصل الثاني: {co_name}")
+                else:
+                    self.lbl_coparent.set_text("الأصل الثاني: لا يوجد")
+                self.btn_set_coparent.set_sensitive(has_parent)
+                self.btn_set_coparent.set_label("تغيير" if co_node is not None else "ربط")
+                self.btn_clear_coparent.set_sensitive(co_node is not None)
                 self.btn_release_free.set_sensitive((not node.is_free) and (node.free_pos is not None))
                 self.btn_clear_links.set_sensitive(self.diagram.has_links_for_node(node.id))
                 for idx, btn in enumerate(self._swatch_buttons):
@@ -4564,6 +5426,9 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                 set_textview_text(self.tv_title, "")
                 set_textview_text(self.tv_note, "")
                 self.dd_leaf_cols.set_sensitive(False)
+                self.lbl_coparent.set_text("الأصل الثاني: لا يوجد")
+                self.btn_set_coparent.set_sensitive(False)
+                self.btn_clear_coparent.set_sensitive(False)
                 self.btn_toggle_collapse.set_sensitive(False)
                 self.btn_release_free.set_sensitive(False)
                 self.btn_clear_links.set_sensitive(False)
@@ -5024,6 +5889,7 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
         def _on_connect_toggled(self, btn) -> None:
             self.connect_mode = btn.get_active()
             self.connect_src_id = None
+            self.coparent_src_id = None
             if self.connect_mode:
                 self._update_status("وضع الربط: اختر المربع الأول ثم المربع الثاني")
             else:
@@ -5177,6 +6043,7 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             self._load_active_tab_state()
             self.connect_src_id = None
             self.reparent_src_id = None
+            self.coparent_src_id = None
             if hasattr(self, "btn_connect") and self.btn_connect.get_active():
                 self.btn_connect.set_active(False)
             self.layout_engine.layout(self.diagram)

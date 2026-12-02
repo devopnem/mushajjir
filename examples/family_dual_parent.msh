@@ -1,0 +1,100 @@
+{
+  "version": "1.7.0",
+  "settings": {
+    "direction": "vertical",
+    "style": "clean",
+    "connector": "orthogonal",
+    "show_arrows": false,
+    "font_family": "Amiri",
+    "font_size": 18,
+    "note_font_size": 15,
+    "h_gap": 24.0,
+    "v_gap": 42.0,
+    "box_pad_x": 16.0,
+    "box_pad_y": 6.0,
+    "min_box_h": 28.0,
+    "brace_height": 14.0,
+    "line_spacing": 4.0,
+    "line_width": 2.0,
+    "max_box_w": 0.0,
+    "page_frame": "none"
+  },
+  "root_ids": [
+    "b8c52e18",
+    "25fc76e6"
+  ],
+  "nodes": [
+    {
+      "id": "b8c52e18",
+      "title": "الأب",
+      "note": "",
+      "parent_id": null,
+      "co_parent_id": null,
+      "children": [
+        "041bf80a",
+        "0cacb942"
+      ],
+      "shape": "rect",
+      "fill_idx": 2,
+      "is_free": false,
+      "free_pos": null,
+      "show_brace": true,
+      "branch_side": "down",
+      "collapsed": false,
+      "leaf_cols": 0,
+      "seed": 724470
+    },
+    {
+      "id": "25fc76e6",
+      "title": "الأم",
+      "note": "",
+      "parent_id": null,
+      "co_parent_id": null,
+      "children": [],
+      "shape": "rect",
+      "fill_idx": 5,
+      "is_free": false,
+      "free_pos": null,
+      "show_brace": true,
+      "branch_side": "down",
+      "collapsed": false,
+      "leaf_cols": 0,
+      "seed": 976900
+    },
+    {
+      "id": "041bf80a",
+      "title": "الابن",
+      "note": "",
+      "parent_id": "b8c52e18",
+      "co_parent_id": "25fc76e6",
+      "children": [],
+      "shape": "rect",
+      "fill_idx": 3,
+      "is_free": false,
+      "free_pos": null,
+      "show_brace": true,
+      "branch_side": "down",
+      "collapsed": false,
+      "leaf_cols": 0,
+      "seed": 976192
+    },
+    {
+      "id": "0cacb942",
+      "title": "الابنة",
+      "note": "",
+      "parent_id": "b8c52e18",
+      "co_parent_id": "25fc76e6",
+      "children": [],
+      "shape": "rect",
+      "fill_idx": 4,
+      "is_free": false,
+      "free_pos": null,
+      "show_brace": true,
+      "branch_side": "down",
+      "collapsed": false,
+      "leaf_cols": 0,
+      "seed": 335355
+    }
+  ],
+  "links": []
+}
