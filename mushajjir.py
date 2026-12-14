@@ -53,7 +53,7 @@ from gi.repository import Pango, PangoCairo  # noqa: E402
 
 APP_NAME = "مُشَجِّر"
 APP_ID = "org.mushajjir.App"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 
 # Preferred Arabic fonts in priority order
 PREFERRED_ARABIC_FONTS = [
@@ -258,6 +258,8 @@ class DiagramSettings:
     style: str = "sketchy"  # "sketchy" (يدوي) or "clean" (هندسي)
     connector: str = "orthogonal"  # "orthogonal", "curved", "straight"
     show_arrows: bool = False
+    emphasize_root: bool = True  # Highlight root node(s) with double frame & bold larger title
+    root_arrows: bool = True  # Draw outward arrowheads on branches leaving root node(s)
     font_family: str = field(default_factory=detect_default_arabic_font)
     font_size: int = 18
     note_font_size: int = 15
@@ -283,6 +285,8 @@ class DiagramSettings:
             style=d.get("style", "sketchy"),
             connector=d.get("connector", "orthogonal"),
             show_arrows=bool(d.get("show_arrows", False)),
+            emphasize_root=bool(d.get("emphasize_root", True)),
+            root_arrows=bool(d.get("root_arrows", True)),
             font_family=d.get("font_family", detect_default_arabic_font()),
             font_size=int(d.get("font_size", 18)),
             note_font_size=int(d.get("note_font_size", 15)),
@@ -1275,16 +1279,19 @@ class LayoutEngine:
         wrap_w = max(0.0, s.max_box_w - s.box_pad_x * 2.0) if s.max_box_w > 40.0 else 0.0
         note_wrap_w = max(0.0, s.max_box_w * 1.15) if s.max_box_w > 40.0 else 0.0
         for node in diagram.nodes.values():
+            is_emph_root = s.emphasize_root and (node.parent_id is None) and (not node.is_free)
+            title_fs = (s.font_size + 2) if is_emph_root else s.font_size
+            extra_pad = 4.0 if is_emph_root else 0.0
             tw, th = self.measure_text(
                 node.title or " ",
                 s.font_family,
-                s.font_size,
-                bold=False,
+                title_fs,
+                bold=is_emph_root,
                 line_spacing=s.line_spacing,
                 max_width=wrap_w,
             )
-            node.w = max(MIN_BOX_W, tw + s.box_pad_x * 2.0)
-            node.h = max(s.min_box_h, th + s.box_pad_y * 2.0)
+            node.w = max(MIN_BOX_W, tw + (s.box_pad_x + extra_pad) * 2.0)
+            node.h = max(s.min_box_h + extra_pad * 1.5, th + (s.box_pad_y + extra_pad) * 2.0)
             if node.note.strip():
                 nw, nh = self.measure_note(
                     node.note,
@@ -2171,8 +2178,8 @@ class DiagramRenderer:
                     cr.line_to(cx, cy)
                     cr.stroke()
 
-            if s.show_arrows:
-                self._draw_arrowhead(cr, cx, cy + (10.0 if upward else -10.0), cx, cy, size=8.0)
+            if s.show_arrows or (s.root_arrows and is_root):
+                self._draw_arrowhead(cr, cx, cy + (10.0 if upward else -10.0), cx, cy, size=8.5)
 
         cr.restore()
 
@@ -2280,8 +2287,8 @@ class DiagramRenderer:
                     cr.line_to(cx, cy)
                     cr.stroke()
 
-            if s.show_arrows:
-                self._draw_arrowhead(cr, cx + (-10.0 if rightward else 10.0), cy, cx, cy, size=8.0)
+            if s.show_arrows or (s.root_arrows and is_root):
+                self._draw_arrowhead(cr, cx + (-10.0 if rightward else 10.0), cy, cx, cy, size=8.5)
 
         cr.restore()
 
@@ -2296,6 +2303,8 @@ class DiagramRenderer:
         side_flag: bool,
     ) -> None:
         s = diagram.settings
+        is_root = (p1.parent_id is None and not p1.is_free) or (p2.parent_id is None and not p2.is_free)
+        show_arr = s.show_arrows or (s.root_arrows and is_root)
         rng = random.Random((p1.seed ^ p2.seed) + 91)
         cr.save()
         cr.set_source_rgb(*fg)
@@ -2326,14 +2335,14 @@ class DiagramRenderer:
                     cr.stroke()
                 else:
                     self._stroke_segment(cr, jx, jy, cx, cy, s.style == "sketchy", rng, amp=0.9)
-                if s.show_arrows:
+                if show_arr:
                     self._draw_arrowhead(
                         cr,
                         jx if s.connector == "straight" else cx,
                         jy if s.connector == "straight" else (cy + (12 if upward else -12)),
                         cx,
                         cy,
-                        8.0,
+                        8.5,
                     )
         else:
             rightward = side_flag
@@ -2360,14 +2369,14 @@ class DiagramRenderer:
                     cr.stroke()
                 else:
                     self._stroke_segment(cr, jx, jy, cx, cy, s.style == "sketchy", rng, amp=0.9)
-                if s.show_arrows:
+                if show_arr:
                     self._draw_arrowhead(
                         cr,
                         jx if s.connector == "straight" else (cx + (-12 if rightward else 12)),
                         jy if s.connector == "straight" else cy,
                         cx,
                         cy,
-                        8.0,
+                        8.5,
                     )
 
         cr.restore()
@@ -2471,8 +2480,8 @@ class DiagramRenderer:
                     cr.line_to(cx, cy)
                     cr.stroke()
 
-            if s.show_arrows:
-                self._draw_arrowhead(cr, cx, cy + (10.0 if upward else -10.0), cx, cy, size=8.0)
+            if s.show_arrows or (s.root_arrows and is_root):
+                self._draw_arrowhead(cr, cx, cy + (10.0 if upward else -10.0), cx, cy, size=8.5)
 
         cr.restore()
 
@@ -2537,8 +2546,8 @@ class DiagramRenderer:
                     cr.line_to(cx, cy)
                     cr.stroke()
 
-            if s.show_arrows:
-                self._draw_arrowhead(cr, cx + (-10.0 if rightward else 10.0), cy, cx, cy, size=8.0)
+            if s.show_arrows or (s.root_arrows and is_root):
+                self._draw_arrowhead(cr, cx + (-10.0 if rightward else 10.0), cy, cx, cy, size=8.5)
 
         cr.restore()
 
@@ -2551,6 +2560,8 @@ class DiagramRenderer:
         fg: Tuple[float, float, float],
     ) -> None:
         s = diagram.settings
+        is_root = (parent.parent_id is None) and (not parent.is_free)
+        show_arr = s.show_arrows or (s.root_arrows and is_root)
         rng = random.Random(child.seed + 31)
         cr.save()
         cr.set_source_rgb(*fg)
@@ -2569,14 +2580,14 @@ class DiagramRenderer:
                 cr.stroke()
             else:
                 self._stroke_segment(cr, x1, y1, x2, y2, s.style == "sketchy", rng, amp=1.0)
-            if s.show_arrows:
+            if show_arr:
                 self._draw_arrowhead(
                     cr,
                     x1 if s.connector == "straight" else x2,
                     y1 if s.connector == "straight" else (y2 + (12 if upward else -12)),
                     x2,
                     y2,
-                    8.0,
+                    8.5,
                 )
         else:
             rightward = child.x > parent.x
@@ -2591,14 +2602,14 @@ class DiagramRenderer:
                 cr.stroke()
             else:
                 self._stroke_segment(cr, x1, y1, x2, y2, s.style == "sketchy", rng, amp=1.0)
-            if s.show_arrows:
+            if show_arr:
                 self._draw_arrowhead(
                     cr,
                     x1 if s.connector == "straight" else (x2 + (-12 if rightward else 12)),
                     y1 if s.connector == "straight" else y2,
                     x2,
                     y2,
-                    8.0,
+                    8.5,
                 )
 
         cr.restore()
@@ -2798,27 +2809,54 @@ class DiagramRenderer:
             cr.fill()
             cr.restore()
 
+        is_emph_root = s.emphasize_root and (node.parent_id is None) and (not node.is_free)
         if node.shape != "none":
             cr.save()
             is_dashed = node.shape == "dashed"
             is_rounded = node.shape in ("rounded", "dashed")
+            outer_lw = s.line_width * (1.28 if is_emph_root else 1.0)
             if s.style == "sketchy" and not is_dashed:
                 cr.set_source_rgb(*fill_rgb)
                 self._rounded_rect_path(cr, x0, y0, node.w, node.h, 12 if is_rounded else 5)
                 cr.fill()
                 cr.set_source_rgb(*fg)
-                cr.set_line_width(s.line_width)
+                cr.set_line_width(outer_lw)
                 self._stroke_sketchy_box(cr, x0, y0, node.w, node.h, rounded=is_rounded, rng=rng)
+                if is_emph_root and node.w > 22.0 and node.h > 18.0:
+                    inset = 4.2
+                    cr.set_line_width(max(1.0, s.line_width * 0.65))
+                    self._stroke_sketchy_box(
+                        cr,
+                        x0 + inset,
+                        y0 + inset,
+                        node.w - inset * 2.0,
+                        node.h - inset * 2.0,
+                        rounded=is_rounded,
+                        rng=random.Random(node.seed + 513),
+                    )
             else:
                 rad = 12.0 if is_rounded else 4.0
                 cr.set_source_rgb(*fill_rgb)
                 self._rounded_rect_path(cr, x0, y0, node.w, node.h, rad)
                 cr.fill_preserve()
                 cr.set_source_rgb(*fg)
-                cr.set_line_width(s.line_width * (0.88 if is_dashed else 1.0))
+                cr.set_line_width(outer_lw * (0.88 if is_dashed else 1.0))
                 if is_dashed:
                     cr.set_dash([9.0, 5.0])
                 cr.stroke()
+                if is_emph_root and node.w > 22.0 and node.h > 18.0:
+                    inset = 4.2
+                    cr.set_dash([])
+                    cr.set_line_width(max(1.0, s.line_width * 0.65))
+                    self._rounded_rect_path(
+                        cr,
+                        x0 + inset,
+                        y0 + inset,
+                        node.w - inset * 2.0,
+                        node.h - inset * 2.0,
+                        max(2.0, rad - 2.5),
+                    )
+                    cr.stroke()
             cr.restore()
 
         if is_selected and (node.free_pos is not None or node.is_free):
@@ -2829,10 +2867,17 @@ class DiagramRenderer:
             cr.restore()
 
         wrap_w = max(0.0, s.max_box_w - s.box_pad_x * 2.0) if s.max_box_w > 40.0 else 0.0
+        title_fs = (s.font_size + 2) if is_emph_root else s.font_size
         cr.save()
         cr.set_source_rgb(*fg)
         layout = make_pango_layout(
-            cr, node.title or " ", s.font_family, s.font_size, line_spacing=s.line_spacing, max_width=wrap_w
+            cr,
+            node.title or " ",
+            s.font_family,
+            title_fs,
+            bold=is_emph_root,
+            line_spacing=s.line_spacing,
+            max_width=wrap_w,
         )
         ox, oy, tw, th = get_tight_extents(layout)
         cr.move_to(node.x - tw / 2.0 - ox, node.y - th / 2.0 - oy)
@@ -4167,6 +4212,22 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             arr_row.append(self.sw_arrows)
             box.append(arr_row)
 
+            emph_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            emph_row.append(Gtk.Label(label="تمييز الجذر تلقائياً (إطار مزدوج):", xalign=0.0, hexpand=True))
+            self.sw_emph_root = Gtk.Switch()
+            self.sw_emph_root.set_tooltip_text("يميز المربع الأصلي (الجذر) بإطار مزدوج وخط عريض أكبر قليلاً")
+            self.sw_emph_root.connect("notify::active", self._on_emph_root_toggled)
+            emph_row.append(self.sw_emph_root)
+            box.append(emph_row)
+
+            rarr_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            rarr_row.append(Gtk.Label(label="أسهم خروج من الجذر:", xalign=0.0, hexpand=True))
+            self.sw_root_arrows = Gtk.Switch()
+            self.sw_root_arrows.set_tooltip_text("يُظهر أسهم الاتجاه الخارجة من المربع الأصلي لبيان أنه نقطة التفرّع")
+            self.sw_root_arrows.connect("notify::active", self._on_root_arrows_toggled)
+            rarr_row.append(self.sw_root_arrows)
+            box.append(rarr_row)
+
             self._fonts_list = list_installed_fonts()
             font_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             font_row.append(Gtk.Label(label="الخط العربي:", xalign=0.0, hexpand=True))
@@ -5438,6 +5499,8 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
             conns = ["orthogonal", "curved", "straight"]
             self.dd_conn.set_selected(conns.index(s.connector) if s.connector in conns else 0)
             self.sw_arrows.set_active(s.show_arrows)
+            self.sw_emph_root.set_active(s.emphasize_root)
+            self.sw_root_arrows.set_active(s.root_arrows)
             if s.font_family in self._fonts_list:
                 self.dd_font.set_selected(self._fonts_list.index(s.font_family))
             self.spin_font.set_value(s.font_size)
@@ -5826,6 +5889,20 @@ def run_gui(initial_files: Optional[List[str]] = None) -> int:
                 return
             self._push_undo()
             self.diagram.settings.show_arrows = sw.get_active()
+            self.canvas.queue_draw()
+
+        def _on_emph_root_toggled(self, sw, _pspec) -> None:
+            if self._updating_ui:
+                return
+            self._push_undo()
+            self.diagram.settings.emphasize_root = sw.get_active()
+            self._relayout_and_redraw()
+
+        def _on_root_arrows_toggled(self, sw, _pspec) -> None:
+            if self._updating_ui:
+                return
+            self._push_undo()
+            self.diagram.settings.root_arrows = sw.get_active()
             self.canvas.queue_draw()
 
         def _on_font_changed(self, dd, _pspec) -> None:
